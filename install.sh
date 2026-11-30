@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026111505
+VERSION=2026113001
 
 set -e
 
@@ -142,6 +142,7 @@ sniffer:
 proxies:
 #PROXIES#
 
+#PROVIDERS#
 proxy-groups:
 #CUSTOM_GROUPS#
   - name: 🛡️ VPN
@@ -193,6 +194,12 @@ rule-providers:
   private-ips: {behavior: ipcidr, type: http, format: mrs, interval: 2592000, path: ./ruleset/geoip-private.mrs, url: 'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip/release/mihomo/private.mrs'}
   youtube: {behavior: domain, type: http, format: mrs, interval: 86400, path: ./ruleset/youtube.mrs, url: 'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/mihomo/youtube.mrs'}
   telegram: {behavior: domain, type: http, format: mrs, interval: 86400, path: ./ruleset/telegram.mrs, url: 'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/mihomo/telegram.mrs'}
+  # Российские ресурсы (списки roscomvpn, обновляются сами)
+  ru-domains: {behavior: domain, type: http, format: mrs, interval: 86400, path: ./ruleset/ru-domains.mrs, url: 'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/mihomo/category-ru.mrs'}
+  ru-geoblock: {behavior: domain, type: http, format: mrs, interval: 86400, path: ./ruleset/ru-geoblock.mrs, url: 'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/mihomo/category-geoblock-ru.mrs'}
+  ru-whitelist: {behavior: domain, type: http, format: mrs, interval: 86400, path: ./ruleset/ru-whitelist.mrs, url: 'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/mihomo/whitelist.mrs'}
+  ru-whitelist-ips: {behavior: ipcidr, type: http, format: mrs, interval: 86400, path: ./ruleset/ru-whitelist-ips.mrs, url: 'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip/release/mihomo/whitelist.mrs'}
+  ru-ips: {behavior: ipcidr, type: http, format: mrs, interval: 86400, path: ./ruleset/ru-ips.mrs, url: 'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip/release/mihomo/direct.mrs'}
   steam: {behavior: domain, type: http, format: mrs, interval: 86400, path: ./ruleset/steam.mrs, url: 'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/mihomo/steam.mrs'}
   epicgames: {behavior: domain, type: http, format: mrs, interval: 86400, path: ./ruleset/epicgames.mrs, url: 'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/mihomo/epicgames.mrs'}
   riot: {behavior: domain, type: http, format: mrs, interval: 86400, path: ./ruleset/riot.mrs, url: 'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/mihomo/riot.mrs'}
@@ -218,6 +225,13 @@ rules:
   - DOMAIN-SUFFIX,nowdrm.co,DIRECT
   # Защита российских сайтов от ботов (S7 и др.) — должна видеть тот же российский IP, что и сам сайт
   - DOMAIN-SUFFIX,servicepipe.tech,DIRECT
+  # Российские сайты и сервисы — напрямую: .ru/.рф/.su, сайты с блокировкой иностранных IP,
+  # банки, госуслуги, маркетплейсы, а также любые серверы, физически находящиеся в России
+  - RULE-SET,ru-domains,DIRECT
+  - RULE-SET,ru-geoblock,DIRECT
+  - RULE-SET,ru-whitelist,DIRECT
+  - RULE-SET,ru-whitelist-ips,DIRECT,no-resolve
+  - RULE-SET,ru-ips,DIRECT,no-resolve
   # Проверки интернета в телефонах и ноутбуках — напрямую, чтобы при сбое VPN
   # устройства не писали «Нет доступа к интернету» и не отключались от Wi-Fi
   - DOMAIN,connectivitycheck.gstatic.com,DIRECT
@@ -407,24 +421,47 @@ if [ -f /etc/connecta/direct.list ]; then
       done > "$TMP_DIR/direct.yaml"
 fi
 # Свои группы и правила (не перезаписываются): /etc/connecta/groups.yaml, /etc/connecta/rules.yaml
-build_clash() {  # $1 = 1 — со своими группами и правилами, 0 — без них
-  : > "$TMP_DIR/cgroups.yaml"; : > "$TMP_DIR/crules.yaml"
+build_clash() {  # $1 = 1 — со своими группами, правилами и второй подпиской, 0 — без них
+  : > "$TMP_DIR/cgroups.yaml"; : > "$TMP_DIR/crules.yaml"; : > "$TMP_DIR/providers.yaml"
   if [ "$1" = 1 ]; then
     [ -f /etc/connecta/groups.yaml ] && cp /etc/connecta/groups.yaml "$TMP_DIR/cgroups.yaml"
     [ -f /etc/connecta/rules.yaml ] && cp /etc/connecta/rules.yaml "$TMP_DIR/crules.yaml"
+    # Вторая подписка (другой провайдер): Mihomo сам загружает её серверы и добавляет в общие группы
+    if [ -s /etc/connecta/sub2 ]; then
+      SUB2=$(head -1 /etc/connecta/sub2)
+      cat > "$TMP_DIR/providers.yaml" <<EOP
+proxy-providers:
+  sub2:
+    type: http
+    url: '$SUB2'
+    interval: 21600
+    path: ./providers/sub2.yaml
+    header:
+      User-Agent: ['clash.meta']
+      x-hwid: ['$HWID']
+    health-check:
+      enable: true
+      url: 'https://www.gstatic.com/generate_204'
+      interval: 300
+    override:
+      additional-prefix: '② '
+
+EOP
+    fi
   fi
   awk -v f="$TMP_DIR/proxies.yaml" -v g="$TMP_DIR/direct.yaml" \
-      -v cg="$TMP_DIR/cgroups.yaml" -v cr="$TMP_DIR/crules.yaml" '
+      -v cg="$TMP_DIR/cgroups.yaml" -v cr="$TMP_DIR/crules.yaml" -v pv="$TMP_DIR/providers.yaml" '
     /^#PROXIES#$/ { while ((getline l < f) > 0) print l; next }
+    /^#PROVIDERS#$/ { while ((getline l < pv) > 0) print l; next }
     /^#CUSTOM_GROUPS#$/ { while ((getline l < cg) > 0) print l; next }
     { print }
     /^rules:$/ { while ((getline l < g) > 0) print l; while ((getline l < cr) > 0) print l }' \
     "$DIR/clash-template.yaml" > "$TMP_DIR/clash.yaml"
 }
 build_clash 1
-if [ -s "$TMP_DIR/cgroups.yaml" ] || [ -s "$TMP_DIR/crules.yaml" ]; then
+if [ -s "$TMP_DIR/cgroups.yaml" ] || [ -s "$TMP_DIR/crules.yaml" ] || [ -s "$TMP_DIR/providers.yaml" ]; then
   if [ -x /opt/clash/bin/clash ] && ! /opt/clash/bin/clash -d /opt/clash -f "$TMP_DIR/clash.yaml" -t >"$TMP_DIR/clash-test.log" 2>&1; then
-    log "Внимание: ошибка в /etc/connecta/groups.yaml или rules.yaml — применяю без них. Подробности: $TMP_DIR/clash-test.log"
+    log "Внимание: ошибка в своих группах/правилах или во второй подписке — применяю без них. Подробности: $TMP_DIR/clash-test.log"
     build_clash 0
   fi
 fi
@@ -484,6 +521,17 @@ case "$1" in
     apply ;;
   list|ls)
     if [ -s "$LIST" ]; then echo "Без VPN:"; sed 's/^/  • /' "$LIST"; else echo "Список исключений пуст."; fi ;;
+  sub2)
+    case "$2" in
+      ""|status)
+        if [ -s /etc/connecta/sub2 ]; then echo "Вторая подписка: $(head -1 /etc/connecta/sub2)"; else echo "Вторая подписка не подключена."; fi ;;
+      off|del|rm)
+        rm -f /etc/connecta/sub2; echo "Вторая подписка отключена."; apply ;;
+      http://*|https://*)
+        case "$2" in *"'"*|*'"'*|*" "*) echo "В ссылке есть кавычки или пробелы — проверьте её."; exit 1 ;; esac
+        echo "$2" > /etc/connecta/sub2; echo "Вторая подписка подключена."; apply ;;
+      *) echo "Пример: connecta sub2 'https://провайдер/ссылка'   (отключить: connecta sub2 off)"; exit 1 ;;
+    esac ;;
   update)
     /usr/bin/connecta-autoupdate.sh now ;;
   autoupdate)
@@ -499,6 +547,8 @@ case "$1" in
     echo "connecta add <сайт или IP> — сайт или адрес пойдёт без VPN"
     echo "connecta del <сайт>        — снова через VPN"
     echo "connecta list              — список исключений"
+    echo "connecta sub2 <ссылка>     — подключить вторую подписку (другого провайдера)"
+    echo "connecta sub2 off          — отключить вторую подписку"
     echo "connecta update            — обновить скрипт с GitHub прямо сейчас"
     echo "connecta autoupdate on|off — включить/выключить автообновление"
     echo "connecta version           — версия и статус автообновления" ;;
