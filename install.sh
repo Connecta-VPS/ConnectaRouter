@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026113001
+VERSION=2026120401
 
 set -e
 
@@ -152,10 +152,13 @@ proxy-groups:
       - ⚡ Самый быстрый
     include-all: true
 
+  # Автогруппы скрыты в панели (hidden), чтобы в них нельзя было закрепить сервер вручную —
+  # иначе они перестают выбирать сами. Выбираются как режим в группе 🛡️ VPN.
   # Работает через «🌀 АВТО-ВЫБОР» (первый в подписке). Если он перестал отвечать —
   # сам переключается на следующую живую страну, а когда АВТО оживёт — возвращается.
   - name: ♻️ Авто с резервом
     type: fallback
+    hidden: true
     include-all: true
     exclude-filter: '(?i)Россия|БС'
     url: 'https://www.gstatic.com/generate_204'
@@ -165,6 +168,7 @@ proxy-groups:
   # Постоянно замеряет задержку и держит самую быструю страну (кроме России)
   - name: ⚡ Самый быстрый
     type: url-test
+    hidden: true
     include-all: true
     exclude-filter: '(?i)Россия|БС'
     url: 'https://www.gstatic.com/generate_204'
@@ -211,6 +215,9 @@ rules:
   - RULE-SET,private-ips,DIRECT,no-resolve
   - IP-CIDR,::/0,REJECT-DROP,no-resolve
   - RULE-SET,private-domains,DIRECT
+  # Зарубежные сервисы, которые НЕ пускают пользователей из России (ChatGPT/OpenAI, Gemini и др.) —
+  # строго через VPN и раньше российских списков, чтобы их адреса не ушли напрямую
+  - RULE-SET,ru-geoblock,🛡️ VPN
   # Российское ТВ и видео (Wink и др.) — напрямую: телеканалы работают только с российского IP
   - DOMAIN-SUFFIX,wink.ru,DIRECT
   - DOMAIN-SUFFIX,wink.am,DIRECT
@@ -225,10 +232,9 @@ rules:
   - DOMAIN-SUFFIX,nowdrm.co,DIRECT
   # Защита российских сайтов от ботов (S7 и др.) — должна видеть тот же российский IP, что и сам сайт
   - DOMAIN-SUFFIX,servicepipe.tech,DIRECT
-  # Российские сайты и сервисы — напрямую: .ru/.рф/.su, сайты с блокировкой иностранных IP,
+  # Российские сайты и сервисы — напрямую: .ru/.рф/.su,
   # банки, госуслуги, маркетплейсы, а также любые серверы, физически находящиеся в России
   - RULE-SET,ru-domains,DIRECT
-  - RULE-SET,ru-geoblock,DIRECT
   - RULE-SET,ru-whitelist,DIRECT
   - RULE-SET,ru-whitelist-ips,DIRECT,no-resolve
   - RULE-SET,ru-ips,DIRECT,no-resolve
@@ -540,6 +546,10 @@ case "$1" in
       on)  rm -f /etc/connecta/no-autoupdate; echo "Автообновление включено." ;;
       *)   echo "connecta autoupdate on | off" ;;
     esac ;;
+  unlock)
+    curl -s 127.0.0.1:9090/proxies | jq -r '.proxies[] | select(.type=="URLTest" or .type=="Fallback") | .name | @uri' \
+      | while read -r g; do curl -s -X DELETE "127.0.0.1:9090/proxies/$g"; done
+    echo "Ручные закрепления в автогруппах сняты — они снова выбирают сервер сами." ;;
   version)
     echo "Версия: $(cat /etc/xray-sub/version 2>/dev/null || echo неизвестна)"
     if [ -f /etc/connecta/no-autoupdate ]; then echo "Автообновление: выключено"; else echo "Автообновление: включено (каждую ночь)"; fi ;;
@@ -551,6 +561,7 @@ case "$1" in
     echo "connecta sub2 off          — отключить вторую подписку"
     echo "connecta update            — обновить скрипт с GitHub прямо сейчас"
     echo "connecta autoupdate on|off — включить/выключить автообновление"
+    echo "connecta unlock            — снять ручное закрепление (замочек) в автогруппах"
     echo "connecta version           — версия и статус автообновления" ;;
 esac
 EOC
@@ -636,6 +647,7 @@ chmod +x /etc/init.d/xray-sub
 # ---------- 7. Расписание: подписка (по умолчанию каждые 6 часов) и обновление скрипта ----------
 # Если расписание уже есть (в т.ч. изменённое пользователем) — не трогаем его
 touch /etc/crontabs/root
+sed -i '/connecta-guard/d' /etc/crontabs/root; rm -f /usr/bin/connecta-guard.sh
 grep -q 'xray-sub-update.sh' /etc/crontabs/root || \
   echo "0 */6 * * * /usr/bin/xray-sub-update.sh >/dev/null 2>&1" >> /etc/crontabs/root
 # Проверка обновлений скрипта — каждую ночь в 4:xx
@@ -651,6 +663,8 @@ set +e
 echo "$VERSION" > "$DIR/version"
 /etc/init.d/clash enable 2>/dev/null
 /etc/init.d/clash start 2>/dev/null
+# Снимаем ручные закрепления в автогруппах (замочки), если они остались с прошлых версий
+( sleep 8; /usr/bin/connecta unlock >/dev/null 2>&1 ) &
 
 sleep 3
 IP=$(curl -s --max-time 10 -x socks5h://127.0.0.1:10808 https://ifconfig.me)
