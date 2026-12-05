@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026120402
+VERSION=2026120502
 
 set -e
 
@@ -356,18 +356,21 @@ INSECURE_DEF='
     and ((.streamSettings.security // "none") | . == "none" or . == "")
     and (enc == "none")
     and ((addr | private_addr) | not);
+  def hy: (.protocol // "" | test("^hysteria")) or ((.streamSettings.network // "") | test("^hysteria"));
 '
 SKIPPED=$(jq -r "$INSECURE_DEF"' (if type == "array" then . else [.] end)
   | [ .[] | (.remarks // "?") as $r | (.outbounds // [])[] | select(insecure) | "\($r) → \(addr)" ] | unique | .[]' "$TMP_DIR/raw" 2>/dev/null)
 [ -n "$SKIPPED" ] && log "Внимание: пропущены хосты VLESS без шифрования (включите TLS/Reality в панели): $(echo "$SKIPPED" | tr '\n' ';')"
 
-# Все балансеры в одном Xray: у каждого свой вход (порт) и свои теги
-jq --argjson port "$BASE_PORT" --argjson mark "$MARK" "$INSECURE_DEF"'
+# Все балансеры в одном Xray: у каждого свой вход (порт) и свои теги.
+# build_xray 1 — без серверов Hysteria (для старых версий xray-core, которые его не знают)
+build_xray() {
+jq --argjson port "$BASE_PORT" --argjson mark "$MARK" --argjson nohy "$1" "$INSECURE_DEF"'
   def pfx($p): if . == null then null else $p + . end;
   (if type == "array" then . else [.] end)
   | (.[0].routing.domainStrategy // "AsIs") as $ds
   | [ to_entries[] | .key as $i | .value as $c | "c\($i)-" as $p
-    | [ ($c.outbounds // [])[] | select(insecure | not) ] as $ob
+    | [ ($c.outbounds // [])[] | select(insecure | not) | select($nohy == 0 or (hy | not)) ] as $ob
     | ($ob | map(.tag)) as $ok
     | {
       inbound: {tag: "in-\($i)", listen: "127.0.0.1", port: ($port + $i), protocol: "socks",
@@ -405,10 +408,61 @@ jq --argjson port "$BASE_PORT" --argjson mark "$MARK" "$INSECURE_DEF"'
   | if ([$all[].bobs[]] | length) > 0
       then .burstObservatory = ([$all[].bobsCfg | select(. != null)][0] + {subjectSelector: [$all[].bobs[]]}) else . end
 ' "$TMP_DIR/raw" > "$TMP_DIR/config.json" || { log "Ошибка: не удалось разобрать JSON"; exit 1; }
+}
 
+# Свежий Xray с GitHub (XTLS/Xray-core) — если версия из репозитория OpenWrt не знает Hysteria.
+# Новая версия сначала проверяет весь конфиг и только потом заменяет старую.
+xray_upgrade() {
+  A=$(. /etc/openwrt_release 2>/dev/null; echo "$DISTRIB_ARCH")
+  case "$A" in
+    aarch64*)                F=arm64-v8a ;;
+    arm_arm1176*|arm_arm926*) F=arm32-v6 ;;
+    arm_*)                   F=arm32-v7a ;;
+    mipsel_*)                F=mips32le ;;
+    mips_*)                  F=mips32 ;;
+    x86_64*)                 F=64 ;;
+    i386*)                   F=32 ;;
+    riscv64*)                F=riscv64 ;;
+    *) log "Неизвестная архитектура роутера ($A), обновить Xray не получится"; return 1 ;;
+  esac
+  command -v unzip >/dev/null 2>&1 || { apk add unzip >/dev/null 2>&1 || opkg install unzip >/dev/null 2>&1; } || true
+  command -v unzip >/dev/null 2>&1 || { log "Нет unzip — обновить Xray не получится"; return 1; }
+  N=/tmp/xray-new; rm -rf "$N"; mkdir -p "$N"
+  log "Скачиваю свежий Xray (linux-$F) с GitHub..."
+  curl -fsSL --max-time 300 -o "$N/x.zip" "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-$F.zip" \
+    || { log "Не удалось скачать Xray с GitHub"; rm -rf "$N"; return 1; }
+  unzip -o -q "$N/x.zip" xray -d "$N" >/dev/null 2>&1; rm -f "$N/x.zip"
+  [ -s "$N/xray" ] || { log "Не удалось распаковать Xray"; rm -rf "$N"; return 1; }
+  chmod +x "$N/xray"
+  "$N/xray" run -test -c "$TMP_DIR/config.json" >"$TMP_DIR/test-new.log" 2>&1 \
+    || { log "Новая версия Xray тоже не приняла конфиг. Подробности: $TMP_DIR/test-new.log"; rm -rf "$N"; return 1; }
+  XB=$(command -v xray)
+  NEW=$(du -k "$N/xray" | cut -f1); OLD=$(du -k "$XB" | cut -f1)
+  AV=$(df -k "$(dirname "$XB")" | awk 'NR==2 {print $4}')
+  [ $((AV + OLD)) -gt $((NEW + 512)) ] \
+    || { log "Не хватает места во флеш-памяти для новой версии Xray (нужно ~$((NEW/1024)) МБ)"; rm -rf "$N"; return 1; }
+  rm -f "$XB" && cp "$N/xray" "$XB" && chmod +x "$XB"
+  rm -rf "$N"
+  log "Xray обновлён до $(xray version 2>/dev/null | head -1 | awk '{print $2}') — серверы Hysteria работают"
+}
+
+build_xray 0
 if ! xray run -test -c "$TMP_DIR/config.json" >"$TMP_DIR/test.log" 2>&1; then
-  log "Ошибка: Xray не принял конфиг, оставляю старый. Подробности: $TMP_DIR/test.log"
-  exit 1
+  if grep -qi hysteria "$TMP_DIR/test.log" && xray_upgrade; then
+    :   # конфиг с Hysteria уже собран и проверен новой версией Xray
+  elif grep -qi hysteria "$TMP_DIR/test.log"; then
+    # Обновить Xray не удалось — собираем балансеры из остальных серверов
+    build_xray 1
+    if xray run -test -c "$TMP_DIR/config.json" >"$TMP_DIR/test.log" 2>&1; then
+      log "Внимание: версия Xray на роутере ($(xray version 2>/dev/null | head -1 | awk '{print $2}')) не поддерживает Hysteria — эти серверы пропущены, работают остальные. Чтобы включить их, обновите xray-core."
+    else
+      log "Ошибка: Xray не принял конфиг, оставляю старый. Подробности: $TMP_DIR/test.log"
+      exit 1
+    fi
+  else
+    log "Ошибка: Xray не принял конфиг, оставляю старый. Подробности: $TMP_DIR/test.log"
+    exit 1
+  fi
 fi
 
 # Конфиг SSClash: шаблон + по одному прокси на каждый балансер
