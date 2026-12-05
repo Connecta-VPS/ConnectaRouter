@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026120504
+VERSION=2026120505
 
 set -e
 
@@ -240,6 +240,9 @@ rules:
   - DOMAIN-SUFFIX,more.tv,DIRECT
   - DOMAIN-SUFFIX,rt.ru,DIRECT
   - DOMAIN-SUFFIX,nowdrm.co,DIRECT
+  # Окко (okko.tv, Окко Спорт и др.) — напрямую
+  - DOMAIN-SUFFIX,okko.tv,DIRECT
+  - DOMAIN-KEYWORD,okko,DIRECT
   # Защита российских сайтов от ботов (S7 и др.) — должна видеть тот же российский IP, что и сам сайт
   - DOMAIN-SUFFIX,servicepipe.tech,DIRECT
   # Приложения российских сервисов на не-.ru доменах (проверяют, не из-за границы ли вы)
