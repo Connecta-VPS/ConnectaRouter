@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026120502
+VERSION=2026120504
 
 set -e
 
@@ -57,6 +57,16 @@ command -v jq   >/dev/null 2>&1 || die "jq не установился"
 
 # Стандартная служба xray из пакета не нужна
 /etc/init.d/xray stop 2>/dev/null || true
+
+# Мало ОЗУ (меньше 512 МБ) — включаем сжатую подкачку zram, чтобы роутер не зависал при пиках
+MEMT=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+if [ "$MEMT" -lt 500 ] && [ ! -x /etc/init.d/zram ]; then
+  say "Оперативной памяти ${MEMT} МБ — включаю сжатую подкачку zram..."
+  if command -v apk >/dev/null 2>&1; then apk add zram-swap >/dev/null 2>&1; else opkg install zram-swap >/dev/null 2>&1; fi
+fi
+if [ "$MEMT" -lt 500 ] && [ -x /etc/init.d/zram ]; then
+  /etc/init.d/zram enable 2>/dev/null; /etc/init.d/zram start 2>/dev/null
+fi
 /etc/init.d/xray disable 2>/dev/null || true
 
 # ---------- 2. SSClash ----------
@@ -413,6 +423,9 @@ jq --argjson port "$BASE_PORT" --argjson mark "$MARK" --argjson nohy "$1" "$INSE
 # Свежий Xray с GitHub (XTLS/Xray-core) — если версия из репозитория OpenWrt не знает Hysteria.
 # Новая версия сначала проверяет весь конфиг и только потом заменяет старую.
 xray_upgrade() {
+  # Архив и распакованный Xray временно лежат в оперативной памяти (/tmp) — на слабых роутерах не рискуем
+  MA=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)
+  [ "${MA:-0}" -ge 90 ] || { log "Мало свободной оперативной памяти (${MA:-?} МБ) — обновление Xray пропущено"; return 1; }
   A=$(. /etc/openwrt_release 2>/dev/null; echo "$DISTRIB_ARCH")
   case "$A" in
     aarch64*)                F=arm64-v8a ;;
@@ -690,7 +703,9 @@ start_service() {
 	[ -f /etc/xray-sub/config.json ] || return 0
 	procd_open_instance
 	procd_set_param command /usr/bin/xray run -c /etc/xray-sub/config.json
-	procd_set_param env XRAY_LOCATION_ASSET=/usr/share/xray-sub
+	# Мягкий лимит памяти для Xray: четверть ОЗУ роутера — сборщик мусора работает активнее, без пиков
+	MEMT=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+	procd_set_param env XRAY_LOCATION_ASSET=/usr/share/xray-sub GOMEMLIMIT=$((MEMT / 4))MiB
 	procd_set_param respawn 3600 5 0
 	procd_set_param stdout 1
 	procd_set_param stderr 1
