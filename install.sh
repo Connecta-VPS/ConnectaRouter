@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026120505
+VERSION=2026120601
 
 set -e
 
@@ -22,6 +22,10 @@ CLASH_DIR=/opt/clash
 
 say() { echo ">>> $*"; }
 die() { echo "!!! $*" >&2; exit 1; }
+
+# Всё тело скрипта лежит в функции main: оболочка читает файл целиком ещё до запуска,
+# поэтому при установке через «wget | sh» никакая команда не сможет «съесть» остаток скрипта из stdin.
+main() {
 
 # ---------- Удаление ----------
 if [ "$SUB_URL" = "uninstall" ]; then
@@ -41,14 +45,20 @@ case "$SUB_URL" in
 esac
 
 # ---------- 1. Пакеты ----------
+# Запуск менеджера пакетов: stdin закрыт, при ошибке показываем её текст
+pkg_run() {
+  "$@" </dev/null >/tmp/connecta-pkg.log 2>&1 && return 0
+  tail -15 /tmp/connecta-pkg.log >&2
+  return 1
+}
 if command -v apk >/dev/null 2>&1; then
   say "Устанавливаю пакеты (apk)..."
-  apk update >/dev/null
-  apk add xray-core jq curl >/dev/null
+  pkg_run apk update || die "Не удалось обновить список пакетов (apk update). Проверьте интернет на роутере: ping -c2 downloads.openwrt.org"
+  pkg_run apk add xray-core jq curl || die "Не удалось установить xray-core, jq, curl. Проверьте место: df -h /overlay"
 elif command -v opkg >/dev/null 2>&1; then
   say "Устанавливаю пакеты (opkg)..."
-  opkg update >/dev/null
-  opkg install xray-core jq curl >/dev/null
+  pkg_run opkg update || die "Не удалось обновить список пакетов (opkg update). Проверьте интернет на роутере"
+  pkg_run opkg install xray-core jq curl || die "Не удалось установить xray-core, jq, curl. Проверьте место: df -h /overlay"
 else
   die "Не найден менеджер пакетов (apk/opkg). Это точно OpenWrt?"
 fi
@@ -59,27 +69,33 @@ command -v jq   >/dev/null 2>&1 || die "jq не установился"
 /etc/init.d/xray stop 2>/dev/null || true
 
 # Мало ОЗУ (меньше 512 МБ) — включаем сжатую подкачку zram, чтобы роутер не зависал при пиках
+# Важно: при set -e любая команда с кодом выхода 1 молча обрывает установку. Init-скрипт zram
+# возвращает 1, если подкачка уже включена, поэтому здесь всё с «|| true» и проверкой /proc/swaps.
 MEMT=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
-if [ "$MEMT" -lt 500 ] && [ ! -x /etc/init.d/zram ]; then
-  say "Оперативной памяти ${MEMT} МБ — включаю сжатую подкачку zram..."
-  if command -v apk >/dev/null 2>&1; then apk add zram-swap >/dev/null 2>&1; else opkg install zram-swap >/dev/null 2>&1; fi
-fi
-if [ "$MEMT" -lt 500 ] && [ -x /etc/init.d/zram ]; then
-  /etc/init.d/zram enable 2>/dev/null; /etc/init.d/zram start 2>/dev/null
+if [ "$MEMT" -lt 500 ]; then
+  if [ ! -x /etc/init.d/zram ]; then
+    say "Оперативной памяти ${MEMT} МБ — включаю сжатую подкачку zram..."
+    if command -v apk >/dev/null 2>&1; then pkg_run apk add zram-swap || true; else pkg_run opkg install zram-swap || true; fi
+  fi
+  if [ -x /etc/init.d/zram ]; then
+    /etc/init.d/zram enable >/dev/null 2>&1 || true
+    grep -q zram /proc/swaps 2>/dev/null || /etc/init.d/zram start >/dev/null 2>&1 || true
+  fi
 fi
 /etc/init.d/xray disable 2>/dev/null || true
 
 # ---------- 2. SSClash ----------
-if [ ! -x /etc/init.d/clash ]; then
+if [ ! -x /etc/init.d/clash ] || [ ! -x /opt/clash/bin/clash ]; then
   say "Устанавливаю SSClash и ядро Mihomo..."
   curl -fsSL --retry 3 -o /tmp/install-ssclash.sh \
     https://raw.githubusercontent.com/zerolabnet/SSClash/main/install-ssclash.sh \
     || die "Не удалось скачать установщик SSClash (нет доступа к GitHub?)"
-  ash /tmp/install-ssclash.sh || true
+  ash /tmp/install-ssclash.sh </dev/null || true
   rm -f /tmp/install-ssclash.sh
   [ -x /etc/init.d/clash ] || die "SSClash не установился. Смотрите вывод выше."
+  [ -x /opt/clash/bin/clash ] || die "Ядро Mihomo (/opt/clash/bin/clash) не скачалось. Смотрите вывод выше."
 else
-  say "SSClash уже установлен"
+  say "SSClash и ядро Mihomo уже установлены"
 fi
 
 # ---------- 3. Настройки ----------
@@ -737,6 +753,13 @@ set +e
 echo "$VERSION" > "$DIR/version"
 /etc/init.d/clash enable 2>/dev/null
 /etc/init.d/clash start 2>/dev/null
+sleep 5
+if ! pidof clash >/dev/null 2>&1 && ! pidof mihomo >/dev/null 2>&1; then
+  say "ВНИМАНИЕ: ядро Mihomo (SSClash) не запустилось. Причина:"
+  /opt/clash/bin/clash -d /opt/clash -t 2>&1 | tail -8
+  logread 2>/dev/null | grep -iE "clash|mihomo" | tail -8
+  say "Пришлите этот вывод в поддержку. Свободная память: $(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo) МБ"
+fi
 # Снимаем ручные закрепления в автогруппах (замочки), если они остались с прошлых версий
 ( sleep 8; /usr/bin/connecta unlock >/dev/null 2>&1 ) &
 
@@ -751,3 +774,7 @@ LANIP=$(uci -q get network.lan.ipaddr | cut -d/ -f1)
 say "Панель управления: http://${LANIP:-IP-роутера}:9090/ui"
 say "Сайт без VPN: connecta add сайт.ru   (список: connecta list)"
 say "Версия $VERSION, автообновление включено (connecta version)"
+
+}
+
+main
