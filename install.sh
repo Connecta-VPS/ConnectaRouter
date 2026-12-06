@@ -12,7 +12,12 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026120601
+VERSION=2026120602
+
+# Тариф «Роутеры»: 0 — проверка выключена (работает любая подписка), 1 — включена.
+# Включайте (и повышайте VERSION), когда тариф, бот и объявление для клиентов готовы.
+PLAN_CHECK=0
+PLAN_URL="connecta.art"
 
 set -e
 
@@ -84,6 +89,26 @@ if [ "$MEMT" -lt 500 ]; then
 fi
 /etc/init.d/xray disable 2>/dev/null || true
 
+# ---------- 1b. Тариф «Роутеры»: проверка при новой установке или смене подписки ----------
+MAC=$(cat /sys/class/net/br-lan/address 2>/dev/null || cat /sys/class/net/eth0/address 2>/dev/null || echo unknown)
+HWID="openwrt-$(echo "$MAC" | md5sum | cut -c1-16)"
+OLD_SUB=$(sed -n "s/^SUB_URL='\(.*\)'$/\1/p" "$DIR/settings" 2>/dev/null | head -1)
+if [ "$PLAN_CHECK" = 1 ] && [ "$OLD_SUB" != "$SUB_URL" ]; then
+  say "Проверяю тариф подписки..."
+  PH=/tmp/connecta-plan.hdr
+  rm -f "$PH"
+  for u in "${SUB_URL%/}/v2ray-json" "$SUB_URL"; do
+    curl -sL --max-time 30 -A "Happ/3.13.0" -H "x-hwid: $HWID" -H "x-device-os: Linux" \
+      -H "x-ver-os: OpenWrt" -H "x-device-model: Router" -D "$PH" -o /dev/null "$u" </dev/null || true
+    grep -qi '^HTTP/[0-9.]* 200' "$PH" 2>/dev/null && break
+  done
+  grep -qi '^HTTP/[0-9.]* 200' "$PH" 2>/dev/null \
+    || die "Не удалось проверить подписку: сервер не ответил. Проверьте ссылку и интернет на роутере."
+  tr -d '\r' < "$PH" | grep -qi '^x-connecta-plan:[[:space:]]*router[[:space:]]*$' \
+    || die "Эта подписка не подходит для роутера. Для роутера нужен отдельный тариф «Роутеры»: $PLAN_URL"
+  rm -f "$DIR/plan" "$DIR/plan-off"
+fi
+
 # ---------- 2. SSClash ----------
 if [ ! -x /etc/init.d/clash ] || [ ! -x /opt/clash/bin/clash ]; then
   say "Устанавливаю SSClash и ядро Mihomo..."
@@ -107,6 +132,8 @@ SUB_URL='$SUB_URL'
 HWID='$HWID'
 BASE_PORT=10808
 MARK=2
+PLAN_CHECK='$PLAN_CHECK'
+PLAN_URL='$PLAN_URL'
 EOF
 say "HWID роутера: $HWID"
 
@@ -339,6 +366,64 @@ TMP_DIR=/tmp/xray-sub
 mkdir -p "$TMP_DIR"
 
 log() { logger -t xray-sub "$*"; echo "$*"; }
+PLAN_CHECK=${PLAN_CHECK:-0}
+PLAN_URL=${PLAN_URL:-connecta.art}
+
+# ---- Тариф «Роутеры» ----
+# Состояние: $DIR/plan (LAST_OK, MISSING_SINCE, LEGACY_UNTIL), флаг выключенного VPN: $DIR/plan-off
+PLAN_STATE="$DIR/plan"; PLAN_OFF="$DIR/plan-off"
+PLAN_WAS_OFF=0; [ -f "$PLAN_OFF" ] && PLAN_WAS_OFF=1
+ps_get() { sed -n "s/^$1=//p" "$PLAN_STATE" 2>/dev/null | head -1; }
+ps_set() { touch "$PLAN_STATE"; sed -i "/^$1=/d" "$PLAN_STATE"; echo "$1=$2" >> "$PLAN_STATE"; }
+ps_del() { sed -i "/^$1=/d" "$PLAN_STATE" 2>/dev/null; return 0; }
+plan_off() {  # $1 — причина
+  if [ ! -f "$PLAN_OFF" ]; then
+    echo "$1" > "$PLAN_OFF"
+    /etc/init.d/xray-sub stop 2>/dev/null; /etc/init.d/xray-sub disable 2>/dev/null
+    /etc/init.d/clash stop 2>/dev/null; /etc/init.d/clash disable 2>/dev/null
+    log "VPN выключен: $1. Интернет работает напрямую. Тариф «Роутеры»: $PLAN_URL"
+  fi
+}
+plan_on() {
+  if [ -f "$PLAN_OFF" ]; then
+    rm -f "$PLAN_OFF"
+    /etc/init.d/xray-sub enable 2>/dev/null; /etc/init.d/clash enable 2>/dev/null
+  fi
+}
+plan_eval() {  # GOT=1 — пришёл настоящий JSON; вызывается после запроса подписки
+  NOW=$(date +%s)
+  tr -d '\r' < "$TMP_DIR/hdr" 2>/dev/null > "$TMP_DIR/hdr.clean"
+  EXP=$(sed -n 's/^[Ss]ubscription-[Uu]serinfo:.*expire=\([0-9]*\).*/\1/p' "$TMP_DIR/hdr.clean" | tail -1)
+  HAS=0
+  grep -qi '^x-connecta-plan:[[:space:]]*router[[:space:]]*$' "$TMP_DIR/hdr.clean" && HAS=1
+  # Запоминаем, что роутер на тарифе «Роутеры» (даже пока проверка выключена)
+  if [ "$GOT" = 1 ] && [ "$HAS" = 1 ]; then ps_set LAST_OK "$NOW"; ps_del MISSING_SINCE; ps_del LEGACY_UNTIL; fi
+  [ "$PLAN_CHECK" = 1 ] || { plan_on; return 0; }
+  # Часы роутера ещё не выставлены (после включения) — ничего не трогаем
+  [ "$NOW" -gt 1796500000 ] || return 0
+  # 1. Срок подписки истёк (ответ панели при этом может быть и настоящим, и заглушкой)
+  if [ -n "$EXP" ] && [ "$EXP" -gt 0 ] && [ "$NOW" -gt "$EXP" ]; then plan_off "срок подписки истёк"; exit 0; fi
+  [ "$GOT" = 1 ] || return 0
+  # 2. Метка тарифа «Роутеры» есть
+  if [ "$HAS" = 1 ]; then plan_on; return 0; fi
+  # 3. Метки нет
+  if [ -n "$(ps_get LAST_OK)" ]; then
+    # раньше был на тарифе «Роутеры», метка пропала: даём сутки на случай ошибки в панели
+    MS=$(ps_get MISSING_SINCE); [ -n "$MS" ] || { MS=$NOW; ps_set MISSING_SINCE "$NOW"; }
+    if [ $((NOW - MS)) -ge 86400 ]; then plan_off "тариф «Роутеры» закончился или сменился"; exit 0; fi
+    log "Внимание: подписка больше не на тарифе «Роутеры». Если его не вернуть, VPN выключится через $(( (86400 - (NOW - MS)) / 3600 )) ч."
+  else
+    # обычная подписка (Premium/Standard): работает до конца уже оплаченного срока
+    LU=$(ps_get LEGACY_UNTIL)
+    if [ -z "$LU" ]; then
+      LU=${EXP:-0}; [ "$LU" -gt 0 ] 2>/dev/null || LU=$((NOW + 2592000))
+      ps_set LEGACY_UNTIL "$LU"
+      log "Подписка не для роутера: VPN работает до $(date -d "@$LU" '+%d.%m.%Y' 2>/dev/null || echo "$LU"), затем нужен тариф «Роутеры»: $PLAN_URL"
+    fi
+    if [ "$NOW" -gt "$LU" ]; then plan_off "срок прежней подписки вышел, нужен тариф «Роутеры»"; exit 0; fi
+  fi
+  return 0
+}
 
 # Базы geosite/geoip для правил из Xray JSON (те же, что у Happ с роутингом roscomvpn)
 GEO_DIR=/usr/share/xray-sub
@@ -354,16 +439,19 @@ fetch() {
   curl -fsSL --max-time 30 -A "Happ/3.13.0" \
     -H "x-hwid: $HWID" -H "x-device-os: Linux" \
     -H "x-ver-os: OpenWrt" -H "x-device-model: Router" \
-    "$1" -o "$TMP_DIR/raw" 2>/dev/null
+    -D "$TMP_DIR/hdr" "$1" -o "$TMP_DIR/raw" 2>/dev/null
 }
 
 is_json() { jq -e 'type == "array" or type == "object"' "$TMP_DIR/raw" >/dev/null 2>&1; }
 
+GOT=1
 if ! { fetch "$SUB_URL" && is_json; }; then
-  if ! { fetch "${SUB_URL%/}/v2ray-json" && is_json; }; then
-    log "Ошибка: подписка не отдала Xray JSON. Проверьте ссылку и лимит устройств."
-    exit 1
-  fi
+  if ! { fetch "${SUB_URL%/}/v2ray-json" && is_json; }; then GOT=0; fi
+fi
+plan_eval
+if [ "$GOT" != 1 ]; then
+  log "Ошибка: подписка не отдала Xray JSON. Проверьте ссылку и лимит устройств."
+  exit 1
 fi
 
 # Базы geo скачиваются, только если правила в подписке на них ссылаются
@@ -573,6 +661,12 @@ if [ -d /opt/clash ] && ! cmp -s "$TMP_DIR/clash.yaml" "$CLASH_CONF"; then
   log "SSClash: список серверов обновлён"
 fi
 
+if [ "$PLAN_WAS_OFF" = 1 ] && [ ! -f "$PLAN_OFF" ]; then
+  /etc/init.d/xray-sub restart 2>/dev/null
+  /etc/init.d/clash restart 2>/dev/null
+  log "Тариф подтверждён, VPN снова включён"
+fi
+
 log "Готово. Серверы: $(tr '\n' ';' < "$TMP_DIR/list.txt")"
 EOS
 chmod +x /usr/bin/xray-sub-update.sh
@@ -638,6 +732,20 @@ case "$1" in
     curl -s 127.0.0.1:9090/proxies | jq -r '.proxies[] | select(.type=="URLTest" or .type=="Fallback") | .name | @uri' \
       | while read -r g; do curl -s -X DELETE "127.0.0.1:9090/proxies/$g"; done
     echo "Ручные закрепления в автогруппах сняты — они снова выбирают сервер сами." ;;
+  plan)
+    . /etc/xray-sub/settings 2>/dev/null
+    S=/etc/xray-sub/plan
+    g() { sed -n "s/^$1=//p" "$S" 2>/dev/null | head -1; }
+    d() { date -d "@$1" '+%d.%m.%Y %H:%M' 2>/dev/null || echo "$1"; }
+    if [ "${PLAN_CHECK:-0}" != 1 ]; then echo "Проверка тарифа: выключена (подходит любая подписка)."
+    elif [ -f /etc/xray-sub/plan-off ]; then
+      echo "VPN выключен: $(cat /etc/xray-sub/plan-off)."; echo "Оформите тариф «Роутеры»: ${PLAN_URL:-connecta.art}"
+    elif [ -n "$(g LEGACY_UNTIL)" ]; then
+      echo "Подписка не для роутера. VPN работает до $(d "$(g LEGACY_UNTIL)"), затем нужен тариф «Роутеры»: ${PLAN_URL:-connecta.art}"
+    elif [ -n "$(g MISSING_SINCE)" ]; then
+      echo "Тариф «Роутеры» не подтверждается с $(d "$(g MISSING_SINCE)"). Через сутки VPN выключится."
+    elif [ -n "$(g LAST_OK)" ]; then echo "Тариф «Роутеры»: подтверждён ($(d "$(g LAST_OK)"))."
+    else echo "Тариф ещё не проверялся. Выполните: connecta update"; fi ;;
   version)
     echo "Версия: $(cat /etc/xray-sub/version 2>/dev/null || echo неизвестна)"
     if [ -f /etc/connecta/no-autoupdate ]; then echo "Автообновление: выключено"; else echo "Автообновление: включено (каждую ночь)"; fi ;;
@@ -650,6 +758,7 @@ case "$1" in
     echo "connecta update            — обновить скрипт с GitHub прямо сейчас"
     echo "connecta autoupdate on|off — включить/выключить автообновление"
     echo "connecta unlock            — снять ручное закрепление (замочек) в автогруппах"
+    echo "connecta plan              — статус тарифа «Роутеры»"
     echo "connecta version           — версия и статус автообновления" ;;
 esac
 EOC
@@ -689,10 +798,14 @@ tar -czf "$TMP/backup.tgz" /etc/xray-sub /usr/bin/xray-sub-update.sh /usr/bin/co
 
 ok=0
 if sh "$TMP/install.sh" "$SUB_URL" > "$TMP/install.log" 2>&1; then
-  sleep 20
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -x socks5h://127.0.0.1:10808 https://www.gstatic.com/generate_204)
-  if [ "$code" = 204 ] && { /etc/init.d/clash running 2>/dev/null || pidof clash >/dev/null || pidof mihomo >/dev/null; }; then
-    ok=1
+  if [ -f "$DIR/plan-off" ]; then
+    ok=1   # VPN намеренно выключен из-за тарифа — проверять нечего
+  else
+    sleep 20
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -x socks5h://127.0.0.1:10808 https://www.gstatic.com/generate_204)
+    if [ "$code" = 204 ] && { /etc/init.d/clash running 2>/dev/null || pidof clash >/dev/null || pidof mihomo >/dev/null; }; then
+      ok=1
+    fi
   fi
 fi
 
@@ -720,6 +833,7 @@ USE_PROCD=1
 
 start_service() {
 	[ -f /etc/xray-sub/config.json ] || return 0
+	[ -f /etc/xray-sub/plan-off ] && return 0
 	procd_open_instance
 	procd_set_param command /usr/bin/xray run -c /etc/xray-sub/config.json
 	# Мягкий лимит памяти для Xray: четверть ОЗУ роутера — сборщик мусора работает активнее, без пиков
@@ -751,6 +865,11 @@ say "Загружаю подписку..."
 set +e
 /usr/bin/xray-sub-update.sh || die "Подписка не загрузилась. Проверьте ссылку и запустите /usr/bin/xray-sub-update.sh ещё раз."
 echo "$VERSION" > "$DIR/version"
+if [ -f "$DIR/plan-off" ]; then
+  say "VPN не включён: $(cat "$DIR/plan-off"). Оформите тариф «Роутеры»: $PLAN_URL"
+  say "Когда тариф появится, VPN включится сам при ближайшем обновлении подписки (connecta plan)."
+  return 0
+fi
 /etc/init.d/clash enable 2>/dev/null
 /etc/init.d/clash start 2>/dev/null
 sleep 5
@@ -774,6 +893,7 @@ LANIP=$(uci -q get network.lan.ipaddr | cut -d/ -f1)
 say "Панель управления: http://${LANIP:-IP-роутера}:9090/ui"
 say "Сайт без VPN: connecta add сайт.ru   (список: connecta list)"
 say "Версия $VERSION, автообновление включено (connecta version)"
+[ "$PLAN_CHECK" = 1 ] && say "Статус тарифа: connecta plan"
 
 }
 
