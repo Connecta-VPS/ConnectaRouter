@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026120603
+VERSION=2026120604
 
 # Тариф «Роутеры»: 0 — проверка выключена (работает любая подписка), 1 — включена.
 # Включайте (и повышайте VERSION), когда тариф, бот и объявление для клиентов готовы.
@@ -31,6 +31,10 @@ die() { echo "!!! $*" >&2; exit 1; }
 # Всё тело скрипта лежит в функции main: оболочка читает файл целиком ещё до запуска,
 # поэтому при установке через «wget | sh» никакая команда не сможет «съесть» остаток скрипта из stdin.
 main() {
+
+# Скрипты записываем через временный файл и mv: старый скрипт, который сейчас выполняется
+# (например, connecta update), продолжает читать прежний файл, а не обрывается на середине новой версии.
+put() { cat > "$1.new" && chmod +x "$1.new" && mv "$1.new" "$1"; }
 
 # ---------- Удаление ----------
 if [ "$SUB_URL" = "uninstall" ]; then
@@ -361,7 +365,7 @@ rules:
 EOT
 
 # ---------- 5. Скрипт обновления подписки ----------
-cat > /usr/bin/xray-sub-update.sh <<'EOS'
+put /usr/bin/xray-sub-update.sh <<'EOS'
 #!/bin/sh
 DIR=/etc/xray-sub
 . "$DIR/settings"
@@ -688,7 +692,7 @@ EOS
 chmod +x /usr/bin/xray-sub-update.sh
 
 # ---------- 5b. Команда connecta для исключений ----------
-cat > /usr/bin/connecta <<'EOC'
+put /usr/bin/connecta <<'EOC'
 #!/bin/sh
 # connecta add <сайт>   — сайт пойдёт без VPN
 # connecta del <сайт>   — снова через VPN
@@ -899,7 +903,7 @@ chmod +x /usr/bin/connecta
 # ---------- 5b2. Защита «нет VPN — нет интернета» (connecta killswitch on) ----------
 # Отдельная таблица nft. Когда VPN работает, трафик устройств перехватывается Mihomo (TPROXY) и в
 # пересылку роутера не попадает. Если перехват пропал (ядро остановлено/упало) — трафик в интернет блокируется.
-cat > /usr/bin/connecta-ks.sh <<'EOK'
+put /usr/bin/connecta-ks.sh <<'EOK'
 #!/bin/sh
 # connecta-ks.sh apply — привести защиту в соответствие с настройками; off — снять
 T=connecta_ks
@@ -924,7 +928,7 @@ table inet $T {
 EONFT
 EOK
 chmod +x /usr/bin/connecta-ks.sh
-cat > /etc/init.d/connecta-ks <<'EOF'
+put /etc/init.d/connecta-ks <<'EOF'
 #!/bin/sh /etc/rc.common
 START=18
 STOP=10
@@ -936,7 +940,7 @@ chmod +x /etc/init.d/connecta-ks
 true
 
 # ---------- 5c. Автообновление скрипта с GitHub ----------
-cat > /usr/bin/connecta-autoupdate.sh <<'EOU'
+put /usr/bin/connecta-autoupdate.sh <<'EOU'
 #!/bin/sh
 # Раз в сутки проверяет install.sh на GitHub. Если VERSION там больше установленной —
 # ставит обновление, проверяет, что VPN работает, а если нет — откатывается назад.
@@ -996,7 +1000,7 @@ EOU
 chmod +x /usr/bin/connecta-autoupdate.sh
 
 # ---------- 6. Служба Xray ----------
-cat > /etc/init.d/xray-sub <<'EOF'
+put /etc/init.d/xray-sub <<'EOF'
 #!/bin/sh /etc/rc.common
 START=95
 STOP=10
