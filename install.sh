@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026120602
+VERSION=2026120603
 
 # Тариф «Роутеры»: 0 — проверка выключена (работает любая подписка), 1 — включена.
 # Включайте (и повышайте VERSION), когда тариф, бот и объявление для клиентов готовы.
@@ -34,11 +34,14 @@ main() {
 
 # ---------- Удаление ----------
 if [ "$SUB_URL" = "uninstall" ]; then
+  # Аварийный выключатель интернета снимаем первым, чтобы устройства не остались без сети
+  nft delete table inet connecta_ks 2>/dev/null || true
+  /etc/init.d/connecta-ks disable 2>/dev/null || true
   /etc/init.d/xray-sub stop 2>/dev/null || true
   /etc/init.d/xray-sub disable 2>/dev/null || true
-  rm -f /etc/init.d/xray-sub /usr/bin/xray-sub-update.sh /usr/bin/connecta /usr/bin/connecta-autoupdate.sh
+  rm -f /etc/init.d/xray-sub /etc/init.d/connecta-ks /usr/bin/xray-sub-update.sh /usr/bin/connecta /usr/bin/connecta-autoupdate.sh /usr/bin/connecta-ks.sh
   rm -rf "$DIR" /tmp/xray-sub /usr/share/xray-sub
-  sed -i '/xray-sub-update.sh/d; /connecta-autoupdate/d' /etc/crontabs/root 2>/dev/null || true
+  sed -i '/xray-sub-update.sh/d; /connecta-autoupdate/d; /connecta-ks/d' /etc/crontabs/root 2>/dev/null || true
   /etc/init.d/cron restart 2>/dev/null || true
   say "Xray-подписка удалена. SSClash оставлен, его можно удалить из LuCI."
   exit 0
@@ -151,6 +154,7 @@ allow-lan: true
 unified-delay: true
 tcp-concurrent: true
 external-controller: 0.0.0.0:9090
+#SECRET#
 external-ui: ./ui
 external-ui-url: 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist-no-fonts.zip'
 
@@ -381,6 +385,7 @@ plan_off() {  # $1 — причина
     echo "$1" > "$PLAN_OFF"
     /etc/init.d/xray-sub stop 2>/dev/null; /etc/init.d/xray-sub disable 2>/dev/null
     /etc/init.d/clash stop 2>/dev/null; /etc/init.d/clash disable 2>/dev/null
+    [ -x /usr/bin/connecta-ks.sh ] && /usr/bin/connecta-ks.sh apply
     log "VPN выключен: $1. Интернет работает напрямую. Тариф «Роутеры»: $PLAN_URL"
   fi
 }
@@ -388,6 +393,7 @@ plan_on() {
   if [ -f "$PLAN_OFF" ]; then
     rm -f "$PLAN_OFF"
     /etc/init.d/xray-sub enable 2>/dev/null; /etc/init.d/clash enable 2>/dev/null
+    [ -x /usr/bin/connecta-ks.sh ] && /usr/bin/connecta-ks.sh apply
   fi
 }
 plan_eval() {  # GOT=1 — пришёл настоящий JSON; вызывается после запроса подписки
@@ -631,13 +637,23 @@ proxy-providers:
 EOP
     fi
   fi
-  awk -v f="$TMP_DIR/proxies.yaml" -v g="$TMP_DIR/direct.yaml" \
+  # Свои настройки роутера (не перезаписываются): пароль панели, режим «за границей», выбор панели
+  SECRET_V=""; [ -s /etc/connecta/secret ] && SECRET_V=$(head -1 /etc/connecta/secret)
+  UI_V=""; [ -s /etc/connecta/ui ] && UI_V=$(head -1 /etc/connecta/ui)
+  ABROAD_V=0; [ -f /etc/connecta/abroad ] && ABROAD_V=1
+  SECRET="$SECRET_V" UIURL="$UI_V" awk -v ab="$ABROAD_V" -v q="'" \
+      -v f="$TMP_DIR/proxies.yaml" -v g="$TMP_DIR/direct.yaml" \
       -v cg="$TMP_DIR/cgroups.yaml" -v cr="$TMP_DIR/crules.yaml" -v pv="$TMP_DIR/providers.yaml" '
     /^#PROXIES#$/ { while ((getline l < f) > 0) print l; next }
     /^#PROVIDERS#$/ { while ((getline l < pv) > 0) print l; next }
     /^#CUSTOM_GROUPS#$/ { while ((getline l < cg) > 0) print l; next }
+    /^#SECRET#$/ { if (ENVIRON["SECRET"] != "") print "secret: " q ENVIRON["SECRET"] q; next }
+    /^external-ui-url:/ { if (ENVIRON["UIURL"] != "") { print "external-ui-url: " q ENVIRON["UIURL"] q; next } }
+    skip { next }
     { print }
-    /^rules:$/ { while ((getline l < g) > 0) print l; while ((getline l < cr) > 0) print l }' \
+    /^rules:$/ { while ((getline l < g) > 0) print l; while ((getline l < cr) > 0) print l }
+    # Режим «за границей»: после локальных адресов всё идёт через VPN, российские списки не применяются
+    ab == 1 && /^  - RULE-SET,private-domains,DIRECT$/ { print "  - MATCH,🛡️ VPN"; skip = 1 }' \
     "$DIR/clash-template.yaml" > "$TMP_DIR/clash.yaml"
 }
 build_clash 1
@@ -677,7 +693,12 @@ cat > /usr/bin/connecta <<'EOC'
 # connecta add <сайт>   — сайт пойдёт без VPN
 # connecta del <сайт>   — снова через VPN
 # connecta list         — список исключений
+# connecta abroad on|off      — режим «за границей»
+# connecta password <пароль>  — пароль на панель управления (:9090)
+# connecta killswitch on|off  — нет VPN — нет интернета
+# connecta ui <название|ссылка> — другая панель управления
 LIST=/etc/connecta/direct.list
+CF=/etc/connecta
 mkdir -p /etc/connecta; touch "$LIST"
 
 clean() {  # https://www.site.ru/page?x=1 -> site.ru ; 1.2.3.4:443 -> 1.2.3.4 ; 1.2.3.0/24 остаётся
@@ -689,6 +710,45 @@ clean() {  # https://www.site.ru/page?x=1 -> site.ru ; 1.2.3.4:443 -> 1.2.3.4 ; 
   fi
 }
 apply() { /usr/bin/xray-sub-update.sh >/dev/null 2>&1 && echo "Применено." || echo "Сохранено, применится при следующем обновлении подписки."; }
+
+# Обращение к панели Mihomo (с паролем, если он задан)
+api() {  # api МЕТОД /путь [аргументы curl]
+  m=$1; p=$2; shift 2
+  sc=$(head -1 "$CF/secret" 2>/dev/null)
+  if [ -n "$sc" ]; then curl -s -m 10 -H "Authorization: Bearer $sc" -X "$m" "http://127.0.0.1:9090$p" "$@"
+  else curl -s -m 10 -X "$m" "http://127.0.0.1:9090$p" "$@"; fi
+}
+wait_api() { i=0; while [ "$i" -lt 25 ]; do api GET /version 2>/dev/null | grep -q version && return 0; sleep 1; i=$((i+1)); done; return 1; }
+sel() {  # sel «группа» «сервер» — выбрать сервер в группе
+  g=$(printf '%s' "$1" | jq -sRr @uri)
+  api PUT "/proxies/$g" -H 'Content-Type: application/json' -d "$(jq -nc --arg n "$2" '{name:$n}')" >/dev/null
+}
+vpn_on() { [ ! -f /etc/xray-sub/plan-off ] && { pidof clash >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1; }; }
+abroad_select() {
+  vpn_on || return 0
+  wait_api || { echo "Панель Mihomo пока не отвечает — выбор сервера сделайте позже: connecta abroad on"; return 0; }
+  if [ -f "$CF/abroad" ]; then
+    n=$(api GET /proxies | jq -r '.proxies["🛡️ VPN"].all[]' 2>/dev/null | grep 'Россия' | grep -v 'БС' | head -1)
+    if [ -n "$n" ]; then sel "🛡️ VPN" "$n"; echo "Выбран сервер: $n"
+    else echo "В подписке нет сервера «Россия» — выберите сервер вручную в панели (группа 🛡️ VPN)."; fi
+  else
+    sel "🛡️ VPN" "♻️ Авто с резервом"; echo "Сервер выбирается автоматически."
+  fi
+}
+setpw() {  # проверка и сохранение пароля панели
+  case "$1" in
+    *[!A-Za-z0-9._@#%+=:,!~-]*) echo "Пароль может содержать только латинские буквы, цифры и символы . _ @ # % + = : , ! ~ -"; return 1 ;;
+  esac
+  [ "${#1}" -ge 6 ] || { echo "Пароль слишком короткий — минимум 6 символов."; return 1; }
+  ( umask 077; echo "$1" > "$CF/secret" )
+}
+ui_url() {
+  case "$1" in
+    zashboard|default) echo "https://github.com/Zephyruso/zashboard/releases/latest/download/dist-no-fonts.zip" ;;
+    metacubexd)        echo "https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip" ;;
+    yacd)              echo "https://github.com/MetaCubeX/Yacd-meta/archive/refs/heads/gh-pages.zip" ;;
+  esac
+}
 
 case "$1" in
   add)
@@ -728,9 +788,76 @@ case "$1" in
       on)  rm -f /etc/connecta/no-autoupdate; echo "Автообновление включено." ;;
       *)   echo "connecta autoupdate on | off" ;;
     esac ;;
+  abroad)
+    case "$2" in
+      on)
+        touch "$CF/abroad"
+        echo "Режим «за границей» включён: всё, кроме локальной сети, идёт через VPN (сервер «Россия»)."
+        apply; abroad_select ;;
+      off)
+        rm -f "$CF/abroad"
+        echo "Режим «за границей» выключен: российские сайты снова идут напрямую."
+        apply; abroad_select ;;
+      ""|status)
+        if [ -f "$CF/abroad" ]; then echo "Режим «за границей»: включён. Выключить: connecta abroad off"
+        else echo "Режим «за границей»: выключен. Включить: connecta abroad on"; fi ;;
+      *) echo "connecta abroad on | off"; exit 1 ;;
+    esac ;;
+  password|pass)
+    case "$2" in
+      "")
+        if [ -s "$CF/secret" ]; then echo "Пароль панели задан. Сменить: connecta password НОВЫЙ_ПАРОЛЬ   Отключить: connecta password off"
+        else echo "Пароль панели не задан. Задать: connecta password ПАРОЛЬ   (или connecta password new — случайный)"; fi ;;
+      off) rm -f "$CF/secret"; echo "Пароль панели отключён."; apply ;;
+      new) pw=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 12); setpw "$pw" && { echo "Пароль панели: $pw"; apply; } ;;
+      *)   setpw "$2" && { echo "Пароль панели задан — панель :9090 будет его спрашивать."; apply; } ;;
+    esac ;;
+  killswitch|ks)
+    case "$2" in
+      on)
+        if [ -f /etc/xray-sub/plan-off ]; then echo "VPN сейчас выключен из-за тарифа — защита включится после его продления."
+        elif ! vpn_on; then echo "VPN сейчас не запущен: включение отрежет интернет. Сначала запустите VPN (/etc/init.d/clash start)."; exit 1; fi
+        touch "$CF/killswitch"; /etc/init.d/connecta-ks enable 2>/dev/null; /usr/bin/connecta-ks.sh apply
+        echo "Защита включена: если VPN не работает, устройства остаются без интернета."
+        echo "Выключить: connecta killswitch off" ;;
+      off)
+        rm -f "$CF/killswitch"; /usr/bin/connecta-ks.sh apply; /etc/init.d/connecta-ks disable 2>/dev/null
+        echo "Защита выключена." ;;
+      ""|status)
+        if [ ! -f "$CF/killswitch" ]; then echo "Защита «нет VPN — нет интернета»: выключена. Включить: connecta killswitch on"
+        elif nft list table inet connecta_ks >/dev/null 2>&1; then echo "Защита «нет VPN — нет интернета»: включена и действует."
+        else echo "Защита включена, но сейчас не действует (VPN выключен по тарифу или правило не загружено): connecta killswitch on"; fi ;;
+      *) echo "connecta killswitch on | off"; exit 1 ;;
+    esac ;;
+  ui)
+    case "$2" in
+      "")
+        cur=$(head -1 "$CF/ui" 2>/dev/null)
+        if [ -z "$cur" ]; then echo "Панель управления: zashboard (по умолчанию)"; else echo "Панель управления: $cur"; fi
+        echo "Сменить: connecta ui zashboard | metacubexd | yacd | https://ссылка-на-zip" ;;
+      zashboard|default) rm -f "$CF/ui"; U=$(ui_url zashboard) ;;
+      metacubexd|yacd) U=$(ui_url "$2"); echo "$U" > "$CF/ui" ;;
+      http://*|https://*)
+        case "$2" in *"'"*|*'"'*|*" "*) echo "В ссылке есть кавычки или пробелы — проверьте её."; exit 1 ;; esac
+        U="$2"; echo "$U" > "$CF/ui" ;;
+      *) echo "connecta ui zashboard | metacubexd | yacd | https://ссылка-на-zip"; exit 1 ;;
+    esac
+    if [ -n "$2" ]; then
+      rm -rf /opt/clash/ui
+      apply
+      if vpn_on; then /etc/init.d/clash restart 2>/dev/null; fi
+      echo "Панель «$2» загрузится при запуске ядра (нужен интернет, 10–30 секунд). Адрес прежний: http://IP-роутера:9090/ui"
+    fi ;;
+  status)
+    /usr/bin/connecta version
+    /usr/bin/connecta plan
+    /usr/bin/connecta abroad status
+    /usr/bin/connecta killswitch status
+    /usr/bin/connecta password
+    /usr/bin/connecta ui | head -1 ;;
   unlock)
-    curl -s 127.0.0.1:9090/proxies | jq -r '.proxies[] | select(.type=="URLTest" or .type=="Fallback") | .name | @uri' \
-      | while read -r g; do curl -s -X DELETE "127.0.0.1:9090/proxies/$g"; done
+    api GET /proxies | jq -r '.proxies[] | select(.type=="URLTest" or .type=="Fallback") | .name | @uri' \
+      | while read -r g; do api DELETE "/proxies/$g" >/dev/null; done
     echo "Ручные закрепления в автогруппах сняты — они снова выбирают сервер сами." ;;
   plan)
     . /etc/xray-sub/settings 2>/dev/null
@@ -759,10 +886,54 @@ case "$1" in
     echo "connecta autoupdate on|off — включить/выключить автообновление"
     echo "connecta unlock            — снять ручное закрепление (замочек) в автогруппах"
     echo "connecta plan              — статус тарифа «Роутеры»"
+    echo "connecta abroad on|off     — режим «за границей» (всё через VPN, сервер «Россия»)"
+    echo "connecta password <пароль> — пароль на панель управления (off — убрать, new — случайный)"
+    echo "connecta killswitch on|off — нет VPN — нет интернета (устройства не выходят в сеть напрямую)"
+    echo "connecta ui <название>     — другая панель: zashboard, metacubexd, yacd или ссылка на zip"
+    echo "connecta status            — всё состояние одной командой"
     echo "connecta version           — версия и статус автообновления" ;;
 esac
 EOC
 chmod +x /usr/bin/connecta
+
+# ---------- 5b2. Защита «нет VPN — нет интернета» (connecta killswitch on) ----------
+# Отдельная таблица nft. Когда VPN работает, трафик устройств перехватывается Mihomo (TPROXY) и в
+# пересылку роутера не попадает. Если перехват пропал (ядро остановлено/упало) — трафик в интернет блокируется.
+cat > /usr/bin/connecta-ks.sh <<'EOK'
+#!/bin/sh
+# connecta-ks.sh apply — привести защиту в соответствие с настройками; off — снять
+T=connecta_ks
+LAN=$(uci -q get network.lan.device); [ -n "$LAN" ] || LAN=br-lan
+case "$1" in
+  off|stop) nft delete table inet $T 2>/dev/null; exit 0 ;;
+esac
+# Защита выключена или VPN выключен из-за тарифа (тогда интернет должен идти напрямую) — правила не нужны
+if [ ! -f /etc/connecta/killswitch ] || [ -f /etc/xray-sub/plan-off ]; then
+  nft delete table inet $T 2>/dev/null; exit 0
+fi
+nft -f - <<EONFT
+add table inet $T
+delete table inet $T
+table inet $T {
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    iifname "$LAN" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } counter reject
+    iifname "$LAN" ip6 daddr != { fc00::/7, fe80::/10, ff00::/8 } counter reject
+  }
+}
+EONFT
+EOK
+chmod +x /usr/bin/connecta-ks.sh
+cat > /etc/init.d/connecta-ks <<'EOF'
+#!/bin/sh /etc/rc.common
+START=18
+STOP=10
+start() { /usr/bin/connecta-ks.sh apply; }
+stop() { /usr/bin/connecta-ks.sh off; }
+EOF
+chmod +x /etc/init.d/connecta-ks
+[ -f /etc/connecta/killswitch ] && /etc/init.d/connecta-ks enable 2>/dev/null
+true
 
 # ---------- 5c. Автообновление скрипта с GitHub ----------
 cat > /usr/bin/connecta-autoupdate.sh <<'EOU'
@@ -794,7 +965,7 @@ sh -n "$TMP/install.sh" || { log "Файл обновления $REMOTE повр
 
 log "Обновляю: $LOCAL -> $REMOTE"
 tar -czf "$TMP/backup.tgz" /etc/xray-sub /usr/bin/xray-sub-update.sh /usr/bin/connecta \
-  /usr/bin/connecta-autoupdate.sh /etc/init.d/xray-sub /opt/clash/config.yaml /etc/crontabs/root 2>/dev/null
+  /usr/bin/connecta-autoupdate.sh /usr/bin/connecta-ks.sh /etc/init.d/xray-sub /etc/init.d/connecta-ks /opt/clash/config.yaml /etc/crontabs/root 2>/dev/null
 
 ok=0
 if sh "$TMP/install.sh" "$SUB_URL" > "$TMP/install.log" 2>&1; then
@@ -857,6 +1028,9 @@ grep -q 'xray-sub-update.sh' /etc/crontabs/root || \
 # Проверка обновлений скрипта — каждую ночь в 4:xx
 grep -q 'connecta-autoupdate' /etc/crontabs/root || \
   echo "$(awk 'BEGIN{srand(); print int(rand()*60)}') 4 * * * /usr/bin/connecta-autoupdate.sh >/dev/null 2>&1" >> /etc/crontabs/root
+# Защита «нет VPN — нет интернета»: раз в 5 минут проверяем, что правило на месте (если защита включена)
+grep -q 'connecta-ks' /etc/crontabs/root || \
+  echo "*/5 * * * * /usr/bin/connecta-ks.sh apply >/dev/null 2>&1" >> /etc/crontabs/root
 /etc/init.d/cron enable 2>/dev/null || true
 /etc/init.d/cron restart 2>/dev/null || true
 
@@ -865,6 +1039,7 @@ say "Загружаю подписку..."
 set +e
 /usr/bin/xray-sub-update.sh || die "Подписка не загрузилась. Проверьте ссылку и запустите /usr/bin/xray-sub-update.sh ещё раз."
 echo "$VERSION" > "$DIR/version"
+/usr/bin/connecta-ks.sh apply 2>/dev/null
 if [ -f "$DIR/plan-off" ]; then
   say "VPN не включён: $(cat "$DIR/plan-off"). Оформите тариф «Роутеры»: $PLAN_URL"
   say "Когда тариф появится, VPN включится сам при ближайшем обновлении подписки (connecta plan)."
@@ -892,6 +1067,7 @@ fi
 LANIP=$(uci -q get network.lan.ipaddr | cut -d/ -f1)
 say "Панель управления: http://${LANIP:-IP-роутера}:9090/ui"
 say "Сайт без VPN: connecta add сайт.ru   (список: connecta list)"
+say "Все команды: connecta  (за границей: connecta abroad on, пароль на панель: connecta password, защита: connecta killswitch on)"
 say "Версия $VERSION, автообновление включено (connecta version)"
 [ "$PLAN_CHECK" = 1 ] && say "Статус тарифа: connecta plan"
 
