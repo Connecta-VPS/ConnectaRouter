@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026121501
+VERSION=2026121502
 
 # Тариф «Роутеры»: 0 — проверка выключена (работает любая подписка), 1 — включена.
 # Включайте (и повышайте VERSION), когда тариф, бот и объявление для клиентов готовы.
@@ -1396,12 +1396,24 @@ if sh "$TMP/install.sh" "$SUB_URL" > "$TMP/install.log" 2>&1; then
   if [ -f "$DIR/plan-off" ]; then
     ok=1   # VPN намеренно выключен из-за тарифа — проверять нечего
   else
-    sleep 20
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -x socks5h://127.0.0.1:10808 https://www.gstatic.com/generate_204)
-    if [ "$code" = 204 ] && { /etc/init.d/clash running 2>/dev/null || pidof clash >/dev/null || pidof mihomo >/dev/null; }; then
-      ok=1
-    fi
+    # Несколько попыток: сразу после перезапуска Xray ещё собирает данные о серверах
+    why="VPN не ответил"
+    n=0
+    while [ "$n" -lt 4 ] && [ "$ok" != 1 ]; do
+      sleep 15
+      n=$((n+1))
+      code=000
+      for port in 10808 10809 10810 10811 10812; do
+        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 -x socks5h://127.0.0.1:$port https://www.gstatic.com/generate_204)
+        [ "$code" = 204 ] && break
+      done
+      if pidof clash >/dev/null || pidof mihomo >/dev/null || /etc/init.d/clash running 2>/dev/null; then run=да; else run=нет; fi
+      if [ "$code" = 204 ] && [ "$run" = да ]; then ok=1; else why="попытка $n: ответ $code, Mihomo запущен: $run"; fi
+    done
+    [ "$ok" = 1 ] || log "Проверка после установки: $why"
   fi
+else
+  log "Установщик завершился с ошибкой (код $?), подробности в $TMP/install.log"
 fi
 
 if [ "$ok" = 1 ]; then
@@ -1495,6 +1507,7 @@ say "Сайт без VPN: connecta add сайт.ru   (список: connecta lis
 say "Все команды: connecta  (за границей: connecta abroad on, пароль на панель: connecta password, защита: connecta killswitch on)"
 say "Версия $VERSION, автообновление включено (connecta version)"
 [ "$PLAN_CHECK" = 1 ] && say "Статус тарифа: connecta plan"
+return 0
 
 }
 
