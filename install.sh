@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026120604
+VERSION=2026121501
 
 # Тариф «Роутеры»: 0 — проверка выключена (работает любая подписка), 1 — включена.
 # Включайте (и повышайте VERSION), когда тариф, бот и объявление для клиентов готовы.
@@ -44,6 +44,10 @@ if [ "$SUB_URL" = "uninstall" ]; then
   /etc/init.d/xray-sub stop 2>/dev/null || true
   /etc/init.d/xray-sub disable 2>/dev/null || true
   rm -f /etc/init.d/xray-sub /etc/init.d/connecta-ks /usr/bin/xray-sub-update.sh /usr/bin/connecta /usr/bin/connecta-autoupdate.sh /usr/bin/connecta-ks.sh
+  rm -rf /www/luci-static/resources/view/connecta /tmp/connecta-luci
+  rm -f /usr/bin/connecta-luci /usr/share/luci/menu.d/luci-app-connecta.json /usr/share/rpcd/acl.d/luci-app-connecta.json
+  rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
+  /etc/init.d/rpcd reload 2>/dev/null || true
   rm -rf "$DIR" /tmp/xray-sub /usr/share/xray-sub
   sed -i '/xray-sub-update.sh/d; /connecta-autoupdate/d; /connecta-ks/d' /etc/crontabs/root 2>/dev/null || true
   /etc/init.d/cron restart 2>/dev/null || true
@@ -76,6 +80,8 @@ else
 fi
 command -v xray >/dev/null 2>&1 || die "xray-core не установился"
 command -v jq   >/dev/null 2>&1 || die "jq не установился"
+# unzip нужен только для смены панели управления (connecta ui); не критичен
+command -v unzip >/dev/null 2>&1 || { if command -v apk >/dev/null 2>&1; then pkg_run apk add unzip || true; else pkg_run opkg install unzip || true; fi; }
 
 # Стандартная служба xray из пакета не нужна
 /etc/init.d/xray stop 2>/dev/null || true
@@ -131,7 +137,7 @@ else
 fi
 
 # ---------- 3. Настройки ----------
-mkdir -p "$DIR"
+mkdir -p "$DIR" /etc/connecta
 MAC=$(cat /sys/class/net/br-lan/address 2>/dev/null || cat /sys/class/net/eth0/address 2>/dev/null || echo unknown)
 HWID="openwrt-$(echo "$MAC" | md5sum | cut -c1-16)"
 cat > "$DIR/settings" <<EOF
@@ -753,6 +759,25 @@ ui_url() {
     yacd)              echo "https://github.com/MetaCubeX/Yacd-meta/archive/refs/heads/gh-pages.zip" ;;
   esac
 }
+# Скачать панель сами (curl идёт через VPN роутера — ядро Mihomo качает напрямую, а GitHub у части
+# провайдеров недоступен) и заменить /opt/clash/ui только если всё скачалось и распаковалось.
+ui_install() {  # ui_install ССЫЛКА
+  if ! command -v unzip >/dev/null 2>&1; then
+    echo "Устанавливаю unzip..."
+    if command -v apk >/dev/null 2>&1; then apk add unzip >/dev/null 2>&1; else opkg update >/dev/null 2>&1; opkg install unzip >/dev/null 2>&1; fi
+  fi
+  command -v unzip >/dev/null 2>&1 || { echo "Не удалось установить unzip. Установите вручную: apk add unzip (или opkg install unzip)"; return 1; }
+  T=/tmp/connecta-ui; rm -rf "$T"; mkdir -p "$T/x"
+  curl -fsSL -m 180 -o "$T/ui.zip" "$1" || { echo "Не удалось скачать панель: $1"; rm -rf "$T"; return 1; }
+  unzip -q -o "$T/ui.zip" -d "$T/x" || { echo "Архив панели повреждён или не распаковался"; rm -rf "$T"; return 1; }
+  idx=$(find "$T/x" -name index.html 2>/dev/null | awk '{print length($0), $0}' | sort -n | head -1 | cut -d' ' -f2-)
+  [ -n "$idx" ] || { echo "В архиве нет index.html — это не панель управления"; rm -rf "$T"; return 1; }
+  rm -rf /opt/clash/ui.new
+  mv "$(dirname "$idx")" /opt/clash/ui.new || { echo "Не удалось подготовить панель"; rm -rf "$T"; return 1; }
+  rm -rf /opt/clash/ui; mv /opt/clash/ui.new /opt/clash/ui
+  rm -rf "$T"
+  return 0
+}
 
 case "$1" in
   add)
@@ -834,23 +859,28 @@ case "$1" in
       *) echo "connecta killswitch on | off"; exit 1 ;;
     esac ;;
   ui)
+    if [ -z "$2" ]; then
+      cur=$(head -1 "$CF/ui" 2>/dev/null)
+      if [ -z "$cur" ]; then echo "Панель управления: zashboard (по умолчанию)"; else echo "Панель управления: $cur"; fi
+      echo "Сменить: connecta ui zashboard | metacubexd | yacd | https://ссылка-на-zip"
+      exit 0
+    fi
     case "$2" in
-      "")
-        cur=$(head -1 "$CF/ui" 2>/dev/null)
-        if [ -z "$cur" ]; then echo "Панель управления: zashboard (по умолчанию)"; else echo "Панель управления: $cur"; fi
-        echo "Сменить: connecta ui zashboard | metacubexd | yacd | https://ссылка-на-zip" ;;
-      zashboard|default) rm -f "$CF/ui"; U=$(ui_url zashboard) ;;
-      metacubexd|yacd) U=$(ui_url "$2"); echo "$U" > "$CF/ui" ;;
+      zashboard|default) U=$(ui_url zashboard); KEEP="" ;;
+      metacubexd|yacd)   U=$(ui_url "$2"); KEEP="$U" ;;
       http://*|https://*)
         case "$2" in *"'"*|*'"'*|*" "*) echo "В ссылке есть кавычки или пробелы — проверьте её."; exit 1 ;; esac
-        U="$2"; echo "$U" > "$CF/ui" ;;
+        U="$2"; KEEP="$U" ;;
       *) echo "connecta ui zashboard | metacubexd | yacd | https://ссылка-на-zip"; exit 1 ;;
     esac
-    if [ -n "$2" ]; then
-      rm -rf /opt/clash/ui
+    echo "Скачиваю панель «$2» (через VPN роутера)..."
+    if ui_install "$U"; then
+      if [ -n "$KEEP" ]; then echo "$KEEP" > "$CF/ui"; else rm -f "$CF/ui"; fi
       apply
-      if vpn_on; then /etc/init.d/clash restart 2>/dev/null; fi
-      echo "Панель «$2» загрузится при запуске ядра (нужен интернет, 10–30 секунд). Адрес прежний: http://IP-роутера:9090/ui"
+      echo "Панель «$2» установлена. Адрес прежний: http://IP-роутера:9090/ui (обновите страницу: Ctrl+F5)"
+    else
+      echo "Прежняя панель оставлена без изменений."
+      exit 1
     fi ;;
   status)
     /usr/bin/connecta version
@@ -937,6 +967,396 @@ stop() { /usr/bin/connecta-ks.sh off; }
 EOF
 chmod +x /etc/init.d/connecta-ks
 [ -f /etc/connecta/killswitch ] && /etc/init.d/connecta-ks enable 2>/dev/null
+true
+
+# ---------- 5b3. Страница «Connecta» в LuCI (Службы → Connecta): всё то же самое кнопками ----------
+put /usr/bin/connecta-luci <<'EOL'
+#!/bin/sh
+# Вспомогательный скрипт страницы LuCI «Connecta». Вызывается только из LuCI (rpcd).
+#   connecta-luci state        — состояние в JSON
+#   connecta-luci run КОМАНДА  — запустить команду в фоне (результат: connecta-luci status)
+#   connecta-luci status       — ход и результат фоновой команды в JSON
+CF=/etc/connecta
+J=/tmp/connecta-luci
+mkdir -p "$J"
+
+state() {
+  ver=$(cat /etc/xray-sub/version 2>/dev/null)
+  plan=$(/usr/bin/connecta plan 2>/dev/null)
+  ui=$(head -1 "$CF/ui" 2>/dev/null)
+  sec=$(head -1 "$CF/secret" 2>/dev/null)
+  lan=$(uci -q get network.lan.ipaddr | cut -d/ -f1)
+  ab=false; [ -f "$CF/abroad" ] && ab=true
+  ks=false; [ -f "$CF/killswitch" ] && ks=true
+  ksa=false; nft list table inet connecta_ks >/dev/null 2>&1 && ksa=true
+  run=false; { pidof clash >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1; } && run=true
+  off=false; [ -f /etc/xray-sub/plan-off ] && off=true
+  jq -n --arg ver "$ver" --arg plan "$plan" --arg ui "$ui" --arg secret "$sec" --arg lan "$lan" \
+    --argjson abroad "$ab" --argjson killswitch "$ks" --argjson ks_active "$ksa" \
+    --argjson running "$run" --argjson plan_off "$off" \
+    '{version:$ver, plan:$plan, ui:$ui, secret:$secret, lan:$lan, abroad:$abroad, killswitch:$killswitch,
+      ks_active:$ks_active, running:$running, plan_off:$plan_off}'
+}
+
+# Команда идёт, пока нет файла результата rc и жив процесс
+is_running() { [ -f "$J/pid" ] && [ ! -f "$J/rc" ] && kill -0 "$(cat "$J/pid")" 2>/dev/null; }
+
+run() {
+  cmd="$1"; shift
+  case "$cmd" in
+    abroad|killswitch|password|ui|add|del|update) ;;
+    apply) ;;
+    *) echo '{"started":false,"error":"unknown command"}'; exit 0 ;;
+  esac
+  if is_running; then echo '{"started":false,"busy":true}'; exit 0; fi
+  rm -f "$J/rc"; : > "$J/out"
+  (
+    if [ "$cmd" = apply ]; then
+      /usr/bin/xray-sub-update.sh > "$J/out" 2>&1; rc=$?
+      if grep -q 'ошибка в своих группах' "$J/out"; then
+        { echo; echo "--- Ошибка Mihomo:"; tail -15 /tmp/xray-sub/clash-test.log 2>/dev/null; } >> "$J/out"
+        rc=1
+      fi
+    else
+      /usr/bin/connecta "$cmd" "$@" > "$J/out" 2>&1; rc=$?
+    fi
+    echo "$rc" > "$J/rc"
+  ) </dev/null >/dev/null 2>&1 &
+  echo $! > "$J/pid"
+  echo '{"started":true}'
+}
+
+status() {
+  r=false; is_running && r=true
+  rc=null; [ -f "$J/rc" ] && rc=$(cat "$J/rc")
+  jq -n --argjson running "$r" --argjson rc "${rc:-null}" --rawfile out "$J/out" \
+    '{running:$running, rc:$rc, out:$out}' 2>/dev/null || echo '{"running":false,"rc":null,"out":""}'
+}
+
+case "$1" in
+  state) state ;;
+  run) shift; run "$@" ;;
+  status) status ;;
+  *) echo '{"error":"usage"}' ;;
+esac
+EOL
+if [ -d /www/luci-static/resources ] || [ -d /usr/share/luci ]; then
+  mkdir -p /www/luci-static/resources/view/connecta /usr/share/luci/menu.d /usr/share/rpcd/acl.d
+  put /www/luci-static/resources/view/connecta/main.js <<'EOJ'
+'use strict';
+'require view';
+'require fs';
+'require ui';
+
+/* Страница «Connecta» в LuCI: управление VPN кнопками. Все действия выполняет /usr/bin/connecta
+   (то же самое, что команды в SSH), поэтому настройки общие. */
+
+var HELPER = '/usr/bin/connecta-luci';
+var F_GROUPS = '/etc/connecta/groups.yaml';
+var F_RULES = '/etc/connecta/rules.yaml';
+var F_DIRECT = '/etc/connecta/direct.list';
+
+var TEMPLATES = [
+	{
+		title: 'Франция, а если недоступна — любой другой сервер (для Gemini)',
+		groups: [
+			"  - name: 🔁 Франция (все серверы)",
+			"    type: fallback",
+			"    include-all: true",
+			"    filter: 'Франция'",
+			"    url: 'https://www.gstatic.com/generate_204'",
+			"    interval: 120",
+			"    timeout: 5000",
+			"",
+			"  - name: 🔁 Франция → резерв",
+			"    type: fallback",
+			"    proxies:",
+			"      - 🔁 Франция (все серверы)",
+			"      - ♻️ Авто с резервом",
+			"    url: 'https://www.gstatic.com/generate_204'",
+			"    interval: 120",
+			"    timeout: 5000",
+			""
+		].join('\n'),
+		rules: [
+			"  - DOMAIN-SUFFIX,gemini.google.com,🔁 Франция → резерв",
+			"  - DOMAIN-SUFFIX,aistudio.google.com,🔁 Франция → резерв",
+			"  - DOMAIN-SUFFIX,generativelanguage.googleapis.com,🔁 Франция → резерв",
+			"  - DOMAIN-SUFFIX,notebooklm.google.com,🔁 Франция → резерв",
+			"  - DOMAIN-SUFFIX,ai.google.dev,🔁 Франция → резерв",
+			""
+		].join('\n')
+	},
+	{
+		title: 'Группа «🎯 Свой выбор» — все серверы на выбор вручную',
+		groups: [
+			"  - name: 🎯 Свой выбор",
+			"    type: select",
+			"    include-all: true",
+			""
+		].join('\n'),
+		rules: ''
+	}
+];
+
+function btn(label, cls, handler) {
+	return E('button', { 'class': 'cbi-button ' + (cls || ''), 'click': handler }, label);
+}
+
+function section(title, descr, children) {
+	var items = [ E('h3', {}, title) ];
+	if (descr) items.push(E('p', { 'class': 'cbi-section-descr' }, descr));
+	return E('div', { 'class': 'cbi-section' }, items.concat(children));
+}
+
+function row(children) {
+	return E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:6px 0' }, children);
+}
+
+/* Ждём завершения фоновой команды (она может идти до пары минут) */
+function waitJob() {
+	return new Promise(function(resolve, reject) {
+		var n = 0;
+		(function tick() {
+			fs.exec_direct(HELPER, [ 'status' ], 'json').then(function(s) {
+				if (!s.running) return resolve(s);
+				if (++n > 240) return reject(new Error('Команда выполняется слишком долго. Проверьте позже: connecta status'));
+				setTimeout(tick, 1500);
+			}).catch(reject);
+		})();
+	});
+}
+
+function showResult(title, s) {
+	var ok = (s.rc === 0);
+	ui.showModal(title, [
+		E('p', { 'style': 'font-weight:bold;color:' + (ok ? 'green' : 'crimson') }, ok ? 'Готово' : 'Не получилось'),
+		E('pre', { 'style': 'max-height:50vh;overflow:auto;white-space:pre-wrap' }, (s.out || '').trim() || '(нет вывода)'),
+		E('div', { 'class': 'right' }, [
+			btn('OK', 'cbi-button-action', function() { ui.hideModal(); window.location.reload(); })
+		])
+	]);
+}
+
+/* Запустить команду connecta (или применение настроек) и показать результат */
+function runJob(title, args) {
+	ui.showModal(title, [ E('p', { 'class': 'spinning' }, 'Выполняется, подождите…') ]);
+	return fs.exec_direct(HELPER, [ 'run' ].concat(args), 'json').then(function(r) {
+		if (r && r.busy) throw new Error('Другая команда ещё выполняется. Подождите минуту.');
+		if (!r || !r.started) throw new Error('Команда не запустилась');
+		return waitJob();
+	}).then(function(s) {
+		showResult(title, s);
+	}).catch(function(e) {
+		ui.hideModal();
+		ui.addNotification(null, E('p', {}, String((e && e.message) || e)), 'danger');
+	});
+}
+
+function uiNameFromUrl(u) {
+	if (!u) return 'zashboard';
+	if (/zashboard/i.test(u)) return 'zashboard';
+	if (/metacubexd/i.test(u)) return 'metacubexd';
+	if (/yacd/i.test(u)) return 'yacd';
+	return 'custom';
+}
+
+function randomPassword() {
+	var a = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+	var b = new Uint8Array(12);
+	window.crypto.getRandomValues(b);
+	var s = '';
+	for (var i = 0; i < b.length; i++) s += a.charAt(b[i] % a.length);
+	return s;
+}
+
+return view.extend({
+	load: function() {
+		return Promise.all([
+			L.resolveDefault(fs.exec_direct(HELPER, [ 'state' ], 'json'), null),
+			L.resolveDefault(fs.read(F_DIRECT), ''),
+			L.resolveDefault(fs.read(F_GROUPS), ''),
+			L.resolveDefault(fs.read(F_RULES), '')
+		]);
+	},
+
+	render: function(data) {
+		var st = data[0], direct = (data[1] || '').split('\n').map(function(x) { return x.trim(); }).filter(Boolean);
+		var groupsText = data[2] || '', rulesText = data[3] || '';
+
+		if (!st) {
+			return E('div', { 'class': 'cbi-section' }, [
+				E('h2', {}, 'Connecta'),
+				E('p', {}, 'Не удалось получить состояние. Установите/обновите Connecta командой connecta update и обновите страницу.')
+			]);
+		}
+
+		var self = this;
+		var abroad = !!st.abroad;
+		var uiName = uiNameFromUrl(st.ui);
+
+		/* ---- Состояние ---- */
+		var head = [
+			E('h2', {}, 'Connecta'),
+			E('p', {}, [
+				'Версия: ', E('b', {}, st.version || 'неизвестна'), ' · VPN: ',
+				st.running ? E('b', { 'style': 'color:green' }, 'работает') : E('b', { 'style': 'color:crimson' }, 'не запущен'),
+				st.plan ? E('div', { 'style': 'margin-top:4px;color:#666' }, st.plan) : ''
+			])
+		];
+
+		/* ---- Режим «где вы» ---- */
+		var modeSec = section('Где вы сейчас',
+			'Дома, в России: российские сайты открываются напрямую, остальное через VPN. За границей: всё идёт через VPN с российским адресом (сервер «Россия»), чтобы работали российские сервисы.', [
+			row([
+				btn('🏠 Я в России', abroad ? '' : 'cbi-button-action', function() { runJob('Режим «в России»', [ 'abroad', 'off' ]); }),
+				btn('✈️ Я за границей', abroad ? 'cbi-button-action' : '', function() { runJob('Режим «за границей»', [ 'abroad', 'on' ]); })
+			]),
+			E('p', { 'class': 'cbi-section-descr' }, 'Сейчас: ' + (abroad ? 'за границей' : 'в России'))
+		]);
+
+		/* ---- Kill switch ---- */
+		var ksText = !st.killswitch ? 'выключена' : (st.ks_active ? 'включена и действует' : 'включена, но сейчас не действует (VPN выключен по тарифу)');
+		var ksSec = section('Защита «нет VPN — нет интернета»',
+			'Если VPN перестал работать, устройства остаются без интернета, а не выходят в сеть напрямую с вашим настоящим адресом.', [
+			row([
+				btn(st.killswitch ? 'Выключить защиту' : 'Включить защиту', st.killswitch ? '' : 'cbi-button-action', function() {
+					runJob('Защита «нет VPN — нет интернета»', [ 'killswitch', st.killswitch ? 'off' : 'on' ]);
+				}),
+				E('span', {}, 'Сейчас: ' + ksText)
+			])
+		]);
+
+		/* ---- Панель управления + пароль ---- */
+		var panelUrl = 'http://' + window.location.hostname + ':9090/ui/' +
+			(st.secret ? '?secret=' + encodeURIComponent(st.secret) + '&hostname=' + window.location.hostname + '&port=9090' : '');
+		var pw = E('input', { 'type': 'password', 'class': 'cbi-input-text', 'style': 'width:220px', 'value': st.secret || '', 'placeholder': 'пароль панели' });
+		function opt(v, label) {
+			var a = { 'value': v };
+			if (uiName === v) a.selected = 'selected';
+			return E('option', a, label);
+		}
+		var uiSel = E('select', { 'class': 'cbi-input-select' }, [
+			opt('zashboard', 'zashboard (по умолчанию)'),
+			opt('metacubexd', 'metacubexd'),
+			opt('yacd', 'yacd (простая)')
+		]);
+		var panelSec = section('Панель управления (выбор серверов)',
+			'Здесь выбирают страну и смотрят соединения. Пароль защищает панель от других устройств в вашей сети; пустое поле — без пароля.', [
+			row([ E('a', { 'class': 'cbi-button cbi-button-action', 'href': panelUrl, 'target': '_blank', 'rel': 'noopener' }, 'Открыть панель') ]),
+			row([
+				E('span', {}, 'Пароль:'), pw,
+				btn('Показать', '', function(ev) {
+					pw.type = (pw.type === 'password') ? 'text' : 'password';
+					ev.target.textContent = (pw.type === 'password') ? 'Показать' : 'Скрыть';
+				}),
+				btn('Случайный', '', function() { pw.type = 'text'; pw.value = randomPassword(); }),
+				btn('Сохранить пароль', 'cbi-button-save', function() {
+					var v = (pw.value || '').trim();
+					runJob('Пароль панели', v ? [ 'password', v ] : [ 'password', 'off' ]);
+				})
+			]),
+			row([
+				E('span', {}, 'Вид панели:'), uiSel,
+				btn('Применить', 'cbi-button-save', function() { runJob('Смена панели', [ 'ui', uiSel.value ]); })
+			]),
+			uiName === 'custom' ? E('p', { 'class': 'cbi-section-descr' }, 'Сейчас своя панель: ' + st.ui) : ''
+		]);
+
+		/* ---- Сайты без VPN ---- */
+		var addInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'style': 'width:260px', 'placeholder': 'sberbank.ru или 1.2.3.4' });
+		var listEls = direct.length ? direct.map(function(d) {
+			return row([ E('code', { 'style': 'min-width:200px' }, d), btn('Удалить', 'cbi-button-remove', function() { runJob('Снова через VPN', [ 'del', d ]); }) ]);
+		}) : [ E('p', { 'class': 'cbi-section-descr' }, 'Список пуст: все сайты идут по обычным правилам.') ];
+		var directSec = section('Сайты без VPN',
+			'Эти сайты и адреса открываются напрямую. Можно вставлять адрес из браузера целиком.',
+			listEls.concat([ row([ addInp, btn('Добавить', 'cbi-button-add', function() {
+				var v = (addInp.value || '').split(/\s+/).filter(Boolean);
+				if (v.length) runJob('Сайт без VPN', [ 'add' ].concat(v));
+			}) ]) ]));
+
+		/* ---- Свои группы и правила ---- */
+		var gArea = E('textarea', { 'rows': 10, 'style': 'width:100%;font-family:monospace', 'spellcheck': 'false' }, groupsText);
+		var rArea = E('textarea', { 'rows': 8, 'style': 'width:100%;font-family:monospace', 'spellcheck': 'false' }, rulesText);
+		var tplSel = E('select', { 'class': 'cbi-input-select' }, TEMPLATES.map(function(t, i) { return E('option', { 'value': i }, t.title); }));
+		function addTo(area, text) {
+			if (!text) return;
+			var cur = area.value.replace(/\s+$/, '');
+			area.value = (cur ? cur + '\n\n' : '') + text;
+		}
+		var customSec = section('Свои группы и правила',
+			'Группа появляется карточкой в панели, правило направляет сайт в группу. Файлы не стираются обновлениями. Если в тексте ошибка, роутер применит настройки без ваших групп и покажет причину.', [
+			row([ E('span', {}, 'Шаблон:'), tplSel, btn('Добавить в поля ниже', '', function() {
+				var t = TEMPLATES[parseInt(tplSel.value, 10)];
+				addTo(gArea, t.groups); addTo(rArea, t.rules);
+			}) ]),
+			E('div', {}, [ E('b', {}, 'Группы'), E('div', { 'class': 'cbi-section-descr' }, 'Файл groups.yaml'), gArea ]),
+			E('div', { 'style': 'margin-top:10px' }, [ E('b', {}, 'Правила'), E('div', { 'class': 'cbi-section-descr' }, 'Файл rules.yaml (работают раньше встроенных)'), rArea ]),
+			row([ btn('Сохранить и применить', 'cbi-button-save', function() {
+				var g = gArea.value.replace(/\s+$/, ''), r = rArea.value.replace(/\s+$/, '');
+				Promise.all([
+					fs.write(F_GROUPS, g ? g + '\n' : ''),
+					fs.write(F_RULES, r ? r + '\n' : '')
+				]).then(function() {
+					return runJob('Применяю настройки', [ 'apply' ]);
+				}).catch(function(e) {
+					ui.addNotification(null, E('p', {}, 'Не удалось сохранить файлы: ' + ((e && e.message) || e)), 'danger');
+				});
+			}) ])
+		]);
+
+		/* ---- Обновление ---- */
+		var updSec = section('Обновление', 'Роутер сам проверяет обновления каждую ночь. Можно проверить сейчас.', [
+			row([ btn('Проверить обновления', '', function() { runJob('Обновление', [ 'update' ]); }) ])
+		]);
+
+		return E('div', {}, head.concat([ modeSec, ksSec, panelSec, directSec, customSec, updSec ]));
+	},
+
+	handleSave: null,
+	handleSaveApply: null,
+	handleReset: null
+});
+EOJ
+  put /usr/share/luci/menu.d/luci-app-connecta.json <<'EOM'
+{
+	"admin/services/connecta": {
+		"title": "Connecta",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "connecta/main"
+		},
+		"depends": {
+			"acl": [ "luci-app-connecta" ]
+		}
+	}
+}
+EOM
+  put /usr/share/rpcd/acl.d/luci-app-connecta.json <<'EOA'
+{
+	"luci-app-connecta": {
+		"description": "Connecta VPN: управление с веб-страницы",
+		"read": {
+			"file": {
+				"/usr/bin/connecta-luci": [ "exec" ],
+				"/etc/connecta/direct.list": [ "read" ],
+				"/etc/connecta/groups.yaml": [ "read" ],
+				"/etc/connecta/rules.yaml": [ "read" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/etc/connecta/groups.yaml": [ "write" ],
+				"/etc/connecta/rules.yaml": [ "write" ]
+			}
+		}
+	}
+}
+EOA
+  rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null
+  /etc/init.d/rpcd reload >/dev/null 2>&1
+fi
 true
 
 # ---------- 5c. Автообновление скрипта с GitHub ----------
@@ -1071,6 +1491,7 @@ fi
 LANIP=$(uci -q get network.lan.ipaddr | cut -d/ -f1)
 say "Панель управления: http://${LANIP:-IP-роутера}:9090/ui"
 say "Сайт без VPN: connecta add сайт.ru   (список: connecta list)"
+[ -f /usr/share/luci/menu.d/luci-app-connecta.json ] && say "Страница с кнопками: LuCI → Службы → Connecta (обновите страницу браузера: Ctrl+F5)"
 say "Все команды: connecta  (за границей: connecta abroad on, пароль на панель: connecta password, защита: connecta killswitch on)"
 say "Версия $VERSION, автообновление включено (connecta version)"
 [ "$PLAN_CHECK" = 1 ] && say "Статус тарифа: connecta plan"
