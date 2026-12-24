@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026122401
+VERSION=2026122402
 
 # Тариф «Роутеры»: 0 — проверка выключена (работает любая подписка), 1 — включена.
 # Включайте (и повышайте VERSION), когда тариф, бот и объявление для клиентов готовы.
@@ -41,6 +41,7 @@ if [ "$SUB_URL" = "uninstall" ]; then
   # Аварийный выключатель интернета снимаем первым, чтобы устройства не остались без сети
   nft delete table inet connecta_ks 2>/dev/null || true
   nft delete table inet connecta_devices 2>/dev/null || true
+  nft delete table inet connecta_routes 2>/dev/null || true
   /etc/init.d/connecta-dns stop 2>/dev/null || true
   rm -f /etc/init.d/connecta-dns
   /etc/init.d/connecta-ks disable 2>/dev/null || true
@@ -614,6 +615,41 @@ jq -r --argjson port "$BASE_PORT" '(if type == "array" then . else [.] end)
   | to_entries[]
   | "  - {name: \((.value.remarks // "Сервер \(.key)") | tojson), type: socks5, server: 127.0.0.1, port: \($port + .key), udp: true}"' \
   "$TMP_DIR/raw" > "$TMP_DIR/proxies.yaml"
+
+# Именованные профили основной подписки. Отдельный вход Mihomo на страну
+# позволяет выбирать её по MAC до проксирования, без закрепления IP в DHCP.
+# Сохраняем порты прежних имён, даже если подписка поменяла порядок профилей.
+old=$(sed -n 's/^# connecta-countries //p' "$CLASH_CONF" 2>/dev/null | head -1)
+jq -c --argjson old "${old:-[]}" --slurpfile xray "$TMP_DIR/config.json" '
+  # Не предлагать как VPN профили, в которых после фильтрации остались
+  # только локальные выходы, например из-за неподдерживаемого протокола.
+  ([$xray[0].outbounds[] |
+    select(.protocol!="freedom" and .protocol!="blackhole" and .protocol!="dns") |
+    .tag | strings | split("-")[0]] | unique) as $usable |
+  (if type=="array" then . else [.] end)
+  | [to_entries[] | .key as $idx | select($usable | index("c\($idx)"))
+      | .value.remarks | select(type=="string") | select(length>0 and length<=192)
+      | select(test("[[:cntrl:]]|авто[- ]?выбор|auto[- ]?select"; "i")|not)]
+  | group_by(.) | map(select(length==1) | .[0]) as $names
+  | ($old | map({key:.name,value:.port}) | from_entries) as $known
+  | ($old | map(.port)) as $used
+  | ([range(18080;18080+($names|length)+($old|length))] - $used) as $free
+  | reduce $names[] as $name ({out:[],i:0};
+      .out += [{name:$name,port:($known[$name] // $free[.i])}]
+      | if $known[$name] then . else .i+=1 end)
+  | .out | map(select(.port>=18080 and .port<32768))' \
+  "$TMP_DIR/raw" > "$TMP_DIR/countries.json" || { log "Ошибка списка стран"; exit 1; }
+country_parts() {
+  jq -r "$1" "$TMP_DIR/countries.json" > "$TMP_DIR/$2" || exit 1
+}
+country_parts 'if length>0 then "listeners:", (.[] |
+  "  - " + ({name:"conn-in-\(.port)", type:"tproxy", listen:"127.0.0.1", port, udp:true}|tojson))
+  else empty end' listeners.yaml
+# Псевдоним защищает синтаксис правил от пробелов, запятых и скобок в названиях.
+country_parts '.[] | "  - " + ({name:"conn-via-\(.port)", type:"select", hidden:true, proxies:[.name]}|tojson)' aliases.yaml
+country_parts '.[] | "  - IN-NAME,conn-in-\(.port),conn-via-\(.port)"' routes.yaml
+country_parts '.[] | "  - AND,((IN-NAME,conn-in-\(.port)),(RULE-SET,ru-geoblock)),conn-via-\(.port)"' georoutes.yaml
+
 # Личные исключения: домены из /etc/connecta/direct.list идут без VPN (по одному на строку)
 : > "$TMP_DIR/direct.yaml"
 if [ -f /etc/connecta/direct.list ]; then
@@ -660,18 +696,23 @@ EOP
   UI_V=""; [ -s /etc/connecta/ui ] && UI_V=$(head -1 /etc/connecta/ui)
   ABROAD_V=0; [ -f /etc/connecta/abroad ] && ABROAD_V=1
   SECRET="$SECRET_V" UIURL="$UI_V" awk -v ab="$ABROAD_V" -v q="'" \
+      -v dir="$TMP_DIR" \
       -v f="$TMP_DIR/proxies.yaml" -v g="$TMP_DIR/direct.yaml" \
       -v cg="$TMP_DIR/cgroups.yaml" -v cr="$TMP_DIR/crules.yaml" -v pv="$TMP_DIR/providers.yaml" '
-    /^#PROXIES#$/ { while ((getline l < f) > 0) print l; next }
+    function part(file, line) { while ((getline line < file)>0) print line; close(file) }
+    BEGIN { getline catalog < (dir "/countries.json"); print "# connecta-countries " catalog }
+    /^#PROXIES#$/ { part(f); part(dir "/listeners.yaml"); next }
     /^#PROVIDERS#$/ { while ((getline l < pv) > 0) print l; next }
-    /^#CUSTOM_GROUPS#$/ { while ((getline l < cg) > 0) print l; next }
+    /^#CUSTOM_GROUPS#$/ { part(dir "/aliases.yaml"); part(cg); next }
     /^#SECRET#$/ { if (ENVIRON["SECRET"] != "") print "secret: " q ENVIRON["SECRET"] q; next }
     /^external-ui-url:/ { if (ENVIRON["UIURL"] != "") { print "external-ui-url: " q ENVIRON["UIURL"] q; next } }
     skip { next }
+    /^  - RULE-SET,ru-geoblock,/ { part(dir "/georoutes.yaml") }
+    /^  - RULE-SET,telegram,/ { part(dir "/routes.yaml") }
     { print }
     /^rules:$/ { while ((getline l < g) > 0) print l; while ((getline l < cr) > 0) print l }
     # Режим «за границей»: после локальных адресов всё идёт через VPN, российские списки не применяются
-    ab == 1 && /^  - RULE-SET,private-domains,DIRECT$/ { print "  - MATCH,🛡️ VPN"; skip = 1 }' \
+    ab == 1 && /^  - RULE-SET,private-domains,DIRECT$/ { part(dir "/routes.yaml"); print "  - MATCH,🛡️ VPN"; skip = 1 }' \
     "$DIR/clash-template.yaml" > "$TMP_DIR/clash.yaml"
 }
 build_clash 1
@@ -682,6 +723,11 @@ if [ -s "$TMP_DIR/cgroups.yaml" ] || [ -s "$TMP_DIR/crules.yaml" ] || [ -s "$TMP
   fi
 fi
 
+if ! /opt/clash/bin/clash -d /opt/clash -f "$TMP_DIR/clash.yaml" -t >"$TMP_DIR/routes-test.log" 2>&1; then
+  log "Mihomo не принял конфигурацию. Оставляю прежнюю. См. $TMP_DIR/routes-test.log"
+  exit 1
+fi
+
 if ! cmp -s "$TMP_DIR/config.json" "$DIR/config.json"; then
   cp "$TMP_DIR/config.json" "$DIR/config.json"
   /etc/init.d/xray-sub enable
@@ -690,7 +736,7 @@ if ! cmp -s "$TMP_DIR/config.json" "$DIR/config.json"; then
 fi
 
 if [ -d /opt/clash ] && ! cmp -s "$TMP_DIR/clash.yaml" "$CLASH_CONF"; then
-  cp "$TMP_DIR/clash.yaml" "$CLASH_CONF"
+  cp "$TMP_DIR/clash.yaml" "$CLASH_CONF.new" && mv "$CLASH_CONF.new" "$CLASH_CONF" || exit 1
   /etc/init.d/clash restart 2>/dev/null
   log "SSClash: список серверов обновлён"
 fi
@@ -701,6 +747,9 @@ if [ "$PLAN_WAS_OFF" = 1 ] && [ ! -f "$PLAN_OFF" ]; then
   log "Тариф подтверждён, VPN снова включён"
 fi
 
+if [ -s /etc/connecta/devices.list ]; then
+  /usr/bin/connecta-ks.sh apply || { log "Не удалось обновить правила устройств"; exit 1; }
+fi
 log "Готово. Серверы: $(tr '\n' ';' < "$TMP_DIR/list.txt")"
 EOS
 chmod +x /usr/bin/xray-sub-update.sh
@@ -790,7 +839,13 @@ ui_install() {  # ui_install ССЫЛКА
 case "$1" in
   devices)
     /usr/bin/connecta-ks.sh devices | jq -r '.devices[] |
-      [if .direct then "Без VPN" else "Общие правила" end, .mac, .ip, .name] | @tsv' ;;
+      [if .direct then "Без VPN" elif .country then .country + (if .missing then " (нет в подписке)" else "" end)
+       else "Общие правила" end, .mac, .ip, .name] | @tsv' ;;
+  countries)
+    /usr/bin/connecta-ks.sh devices | jq -r '.countries[]' ;;
+  country)
+    [ "$#" = 3 ] || { echo "Пример: connecta country 02:11:22:33:44:55 '🇩🇪 Германия'"; exit 1; }
+    exec /usr/bin/connecta-ks.sh country "$2" "$3" ;;
   bypass|restore)
     [ "$#" = 2 ] || { echo "Пример: connecta $1 02:11:22:33:44:55"; exit 1; }
     exec /usr/bin/connecta-ks.sh "$1" "$2" ;;
@@ -929,6 +984,8 @@ case "$1" in
     echo "connecta del <сайт>        — снова через VPN"
     echo "connecta list              — список исключений"
     echo "connecta devices           — устройства домашней сети и их режимы"
+    echo "connecta countries         — список стран из основной подписки"
+    echo "connecta country <MAC> 'название' — выбрать страну для устройства"
     echo "connecta bypass <MAC>      — без VPN и защиты для этого устройства"
     echo "connecta restore <MAC>     — вернуть общие правила устройства"
     echo "connecta sub2 <ссылка>     — подключить вторую подписку (другого провайдера)"
@@ -988,6 +1045,10 @@ LIST=$CF/devices.list
 LAN=$(uci -q get network.lan.device); [ -n "$LAN" ] || LAN=br-lan
 case "$LAN" in *[!a-zA-Z0-9._:-]*) echo "Проверьте network.lan.device"; exit 1 ;; esac
 MAC_RE='^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$'
+catalog() {
+  countries=$(sed -n 's/^# connecta-countries //p' /opt/clash/config.yaml 2>/dev/null | head -1)
+  [ -n "$countries" ] || countries='[]'
+}
 dns_running() {
   pid=$(cat /var/run/connecta-dns.pid 2>/dev/null)
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
@@ -997,6 +1058,10 @@ dns_running() {
 
 # IP только для отображения. Аренда DHCP не гарантирует присутствия в сети.
 devices() {
+  catalog
+  routed=false
+  if [ ! -f /etc/xray-sub/plan-off ] && nft list table inet connecta_routes >/dev/null 2>&1 &&
+     nft list chain inet clash proxy >/dev/null 2>&1; then routed=true; fi
   leases=$(uci -q get 'dhcp.@dnsmasq[0].leasefile')
   # Один файл dnsmasq может содержать и аренды из гостевых сетей.
   nets=$(ip -4 addr show dev "$LAN" 2>/dev/null | awk '$1=="inet" {printf "%s ",$2}')
@@ -1020,19 +1085,23 @@ devices() {
       }' "${leases:-/tmp/dhcp.leases}" 2>/dev/null
     ip neigh show dev "$LAN" 2>/dev/null | awk '
       !/FAILED|INCOMPLETE/ {for(i=2;i<NF;i++) if($i=="lladdr") print tolower($(i+1)), "neighbor", $1}'
-    awk '{print $1, "saved"}' "$LIST" 2>/dev/null
+    awk 'NF==1 {print $1, "saved"} NF==2 {print $1, "country", $2}' "$LIST" 2>/dev/null
   } | awk -v re="$MAC_RE" '$1 ~ re && $1!="00:00:00:00:00:00"' |
-    jq -Rn --argjson active "$active" '
+    jq -Rn --argjson active "$active" --argjson routed "$routed" --argjson catalog "$countries" '
+      ($catalog|map(.name)) as $names |
       [inputs | split(" ")] | group_by(.[0]) | map(
         (map(select(.[1]=="lease")) | last) as $lease |
         (map(select(.[1]=="neighbor") | .[2])) as $ips |
+        (map(select(.[1]=="country") | .[2] | try @base64d) | first) as $country |
         {mac:.[0][0], direct:any(.[][1]; .=="saved"),
+         country:$country, missing:($country!=null and ($names|index($country))==null),
          name:($lease[3] | if .=="*" or .==null then "" else . end),
          ip: (($ips | map(select(contains(":")|not)) | first) // $lease[2] // $ips[0] // "")}
-      ) | sort_by((.direct|not), .name, .mac) | {devices:., active:$active}'
+      ) | sort_by((.direct|not), (.country==null), .name, .mac)
+        | {devices:., countries:$names, active:$active, routed:$routed}'
 }
 
-# Обе таблицы обновляются одной транзакцией. Возврат из forward здесь
+# Все таблицы обновляются одной транзакцией. Возврат из forward здесь
 # не отменяет обычную фильтрацию в fw4. SSClash пропускает routing-mark 2
 # в CLASH_MARK до блокировки QUIC и установки метки TPROXY (priority -150).
 rules() {
@@ -1040,6 +1109,28 @@ rules() {
   echo 'delete table inet connecta_devices'
   echo 'add table inet connecta_ks'
   echo 'delete table inet connecta_ks'
+  echo 'add table inet connecta_routes'
+  echo 'delete table inet connecta_routes'
+  # SSClash ставит метку 1 на этапе -150. Меняем только точку входа таких
+  # пакетов до его TPROXY (-100), затем возвращаем метку для ip rule table 100.
+  # Локальные и исключённые пакеты сюда не попадают.
+  if [ -n "$routes" ] && [ ! -f /etc/xray-sub/plan-off ]; then
+    cat <<EONFT
+table inet connecta_routes {
+  chain choose {
+    type filter hook prerouting priority -101; policy accept;
+    iifname != "$LAN" return
+    meta nfproto != ipv4 return
+    meta mark != 1 return
+$routes
+  }
+  chain restore_mark {
+    type filter hook prerouting priority -99; policy accept;
+    iifname "$LAN" meta mark 0x434e0001 meta mark set 1
+  }
+}
+EONFT
+  fi
   skip=''
   if [ -n "$macs" ]; then
     skip="iifname \"$LAN\" ether saddr { $macs } counter return"
@@ -1085,11 +1176,25 @@ EONFT
 
 apply_rules() {
   macs=''
+  routes=''
   if [ -s "$1" ]; then
+    # Старые записи содержат только MAC. Второе поле — имя страны в base64.
     macs=$(awk -v re="$MAC_RE" '
-      $0 !~ re || $0=="00:00:00:00:00:00" {exit 1}
-      {printf "%s%s", (NR>1 ? ", " : ""), $0}' "$1") || { echo "Ошибка в $LIST"; return 1; }
-    [ -n "$macs" ] || return 1
+      $1 !~ re || $1=="00:00:00:00:00:00" || NF>2 || seen[$1]++ {exit 1}
+      NF==1 {printf "%s%s", (n++ ? ", " : ""), $1}' "$1") || { echo "Ошибка в $LIST"; return 1; }
+    if grep -q ' ' "$1"; then
+      catalog
+      routes=$(jq -Rrn --argjson catalog "$countries" --arg re "$MAC_RE" '
+        ($catalog | map({key:(.name|@base64),value:.port}) | from_entries) as $ports |
+        inputs | split(" ") | select(length==2) | .[0] as $mac | $ports[.[1]] as $port |
+        select($port!=null) |
+        if ($mac|test($re)) and ($port|type)=="number" and $port>=18080 and $port<32768 then
+          "    ether saddr \($mac) meta l4proto { tcp, udp } counter tproxy ip to 127.0.0.1:\($port) meta mark set 0x434e0001 return",
+          "    ether saddr \($mac) meta l4proto { tcp, udp } counter drop"
+        else error("invalid MAC or listener") end' "$1") || return 1
+    fi
+  fi
+  if [ -n "$macs" ]; then
     dns_uid=$(awk -F: '$1=="dnsmasq" && $3~/^[0-9]+$/ {print $3; exit}' /etc/passwd)
     [ -n "$dns_uid" ] || { echo "Не найден пользователь dnsmasq."; return 1; }
     if ! dns_running; then
@@ -1106,14 +1211,14 @@ apply_rules() {
     fi
   fi
   rules | nft -f - || return 1
-  if [ -z "$macs" ] && { dns_running || [ -s "$LIST" ]; }; then /etc/init.d/connecta-dns stop; fi
+  if [ -z "$macs" ] && dns_running; then /etc/init.d/connecta-dns stop; fi
   return 0
 }
 
 case "$1" in
   devices) devices; exit $? ;;
   off|stop) nft delete table inet connecta_ks 2>/dev/null; exit 0 ;;
-  bypass|restore)
+  bypass|restore|country)
     mac=$(printf '%s' "$2" | tr A-F a-f)
     if [ "${#mac}" != 17 ] || [ "$mac" = 00:00:00:00:00:00 ] || ! printf '%s\n' "$mac" | grep -Eq "$MAC_RE"; then
       echo "Введите MAC устройства, например 02:11:22:33:44:55"; exit 1
@@ -1131,7 +1236,7 @@ if [ "$1" = apply ]; then
   apply_rules "$LIST" && exit 0
   # При сбое отдельного DNS на старте защита остальных должна работать.
   if [ -f "$CF/killswitch" ] && ! nft list table inet connecta_ks >/dev/null 2>&1; then
-    macs=''; rules | nft -f -
+    macs=''; routes=''; rules | nft -f -
   fi
   exit 1
 fi
@@ -1145,18 +1250,29 @@ if [ "$1" = bypass ]; then
   fi
 fi
 umask 077
+if [ "$1" = country ]; then
+  catalog
+  code=$(printf '%s\n' "$countries" | jq -er --arg name "$3" '.[] | select(.name==$name) | .name | @base64') ||
+    { echo "Страна не найдена в основной подписке. Обновите список устройств."; exit 1; }
+  if nft list table inet clash >/dev/null 2>&1 &&
+     ! nft list chain inet clash proxy 2>/dev/null | grep -Eq 'meta mark (0x0*1|1) .*tproxy'; then
+    echo "Нужен режим TPROXY в SSClash. Проверьте настройки перехвата."; exit 1
+  fi
+fi
 if [ -f "$LIST" ]; then
-  awk -v m="$mac" '$0!=m' "$LIST" > "$tmp" || exit 1
+  awk -v m="$mac" '$1!=m' "$LIST" > "$tmp" || exit 1
 else
   : > "$tmp" || exit 1
 fi
 if [ "$1" = bypass ]; then echo "$mac" >> "$tmp" || exit 1; fi
+if [ "$1" = country ]; then printf '%s %s\n' "$mac" "$code" >> "$tmp" || exit 1; fi
 if ! apply_rules "$tmp" || ! mv "$tmp" "$LIST"; then
   echo "Не удалось применить изменение. Возвращаю предыдущие правила."
   apply_rules "$LIST" || echo "Проверьте nftables и DNS через logread."
   exit 1
 fi
 if [ "$1" = bypass ]; then echo "$mac — без VPN и защиты Connecta."
+elif [ "$1" = country ]; then echo "$mac — для VPN выбран профиль $3."
 else echo "$mac — снова по общим правилам Connecta."; fi
 echo "Переподключите устройство, чтобы закрыть старые соединения."
 EOK
@@ -1204,7 +1320,7 @@ is_running() { [ -f "$J/pid" ] && [ ! -f "$J/rc" ] && kill -0 "$(cat "$J/pid")" 
 run() {
   cmd="$1"; shift
   case "$cmd" in
-    abroad|killswitch|password|ui|add|del|update|bypass|restore) ;;
+    abroad|killswitch|password|ui|add|del|update|bypass|restore|country) ;;
     apply) ;;
     *) echo '{"started":false,"error":"unknown command"}'; exit 0 ;;
   esac
@@ -1383,24 +1499,46 @@ function deviceSection(data) {
 			body.appendChild(E('p', { 'style': 'color:crimson' }, 'Исключения сохранены, но правила или DNS не работают. Проверьте /usr/bin/connecta-ks.sh apply по SSH.'));
 		if (!s.devices.length)
 			body.appendChild(E('p', {}, 'Устройства пока не найдены. Подключите устройство к домашней сети и обновите список.'));
+		var countries = s.countries || [];
+		if (!countries.length)
+			body.appendChild(E('p', {}, 'В основной подписке нет доступных стран. Обновите подписку или выберите общие правила.'));
 		s.devices.forEach(function(d) {
 			var title = d.name || d.ip || 'Сохранённое устройство';
 			var info = E('div', { 'style': 'flex:1 1 210px;overflow-wrap:anywhere' }, [
 				E('strong', {}, [ document.createTextNode(title) ]),
 				E('div', {}, [ document.createTextNode((d.name && d.ip ? d.ip + ' · ' : '') + d.mac) ])
 			]);
-			body.appendChild(row([
-				info,
-				E('span', { 'style': 'flex:0 1 155px' }, d.direct ? (s.active ? 'Без VPN' : 'Не подтверждено') : 'Общие правила'),
-				btn(d.direct ? 'Вернуть VPN' : 'Отключить VPN', d.direct ? 'cbi-button-action' : '', function() {
-					runJob(d.direct ? 'Вернуть общие правила' : 'Устройство без VPN', [ d.direct ? 'restore' : 'bypass', d.mac ]);
-				})
-			]));
+			var current = d.direct ? 'direct' : (d.country ? 'vpn:' + d.country : 'default');
+			function option(value, label) {
+				var attrs = { 'value': value };
+				if (current === value) attrs.selected = 'selected';
+				return E('option', attrs, [ document.createTextNode(label) ]);
+			}
+			var options = [ option('default', 'Общие правила'), option('direct', 'Без VPN') ];
+			countries.forEach(function(name) { options.push(option('vpn:' + name, name)); });
+			if (d.missing) options.push(option(current, d.country + ' (нет в подписке)'));
+			var select = E('select', {
+				'class': 'cbi-input-select', 'aria-label': 'Маршрут для ' + d.mac,
+				'style': 'flex:1 1 215px;min-width:0;max-width:100%',
+				'change': function() { save.disabled = select.value === current; }
+			}, options);
+			var save = btn('Применить', 'cbi-button-save', function() {
+				if (select.value === current) return;
+				if (select.value === 'direct') return runJob('Устройство без VPN', [ 'bypass', d.mac ]);
+				if (select.value === 'default') return runJob('Общие правила', [ 'restore', d.mac ]);
+				return runJob('Страна для устройства', [ 'country', d.mac, select.value.slice(4) ]);
+			});
+			save.disabled = true;
+			body.appendChild(row([ info, select, save ]));
+			if (d.missing || (d.country && !s.routed))
+				body.appendChild(E('p', { 'style': 'color:crimson' }, d.missing
+					? 'Профиль пропал из подписки. Сейчас действуют общие правила. При его возвращении выбор восстановится.'
+					: 'Выбор сохранён, но сейчас маршрутизация по странам не активна. Проверьте VPN и режим TPROXY.'));
 		});
 	}
 	draw(data);
-	return section('Устройства без VPN',
-		'Отключите VPN для нужного устройства. Оно будет выходить через провайдера даже при включённой защите «нет VPN — нет интернета». Выбор сохраняется по MAC-адресу.', [
+	return section('Устройства и страны',
+		'Выберите страну для VPN-трафика устройства и нажмите «Применить». Сайты и игры с прямым доступом сохранят его. В режиме «Без VPN» устройство выходит через провайдера даже при включённой защите.', [
 			body,
 			row([ btn('Обновить список', '', function(ev) {
 				var button = ev.currentTarget;
