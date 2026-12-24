@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026121502
+VERSION=2026122401
 
 # Тариф «Роутеры»: 0 — проверка выключена (работает любая подписка), 1 — включена.
 # Включайте (и повышайте VERSION), когда тариф, бот и объявление для клиентов готовы.
@@ -40,6 +40,9 @@ put() { cat > "$1.new" && chmod +x "$1.new" && mv "$1.new" "$1"; }
 if [ "$SUB_URL" = "uninstall" ]; then
   # Аварийный выключатель интернета снимаем первым, чтобы устройства не остались без сети
   nft delete table inet connecta_ks 2>/dev/null || true
+  nft delete table inet connecta_devices 2>/dev/null || true
+  /etc/init.d/connecta-dns stop 2>/dev/null || true
+  rm -f /etc/init.d/connecta-dns
   /etc/init.d/connecta-ks disable 2>/dev/null || true
   /etc/init.d/xray-sub stop 2>/dev/null || true
   /etc/init.d/xray-sub disable 2>/dev/null || true
@@ -55,6 +58,11 @@ if [ "$SUB_URL" = "uninstall" ]; then
   exit 0
 fi
 
+case "$SUB_URL" in
+  upgrade)
+    SUB_URL=$(sed -n "s/^SUB_URL='\(.*\)'$/\1/p" "$DIR/settings" 2>/dev/null | head -1)
+    [ -n "$SUB_URL" ] || die "Подписка не найдена. Укажите ссылку при установке." ;;
+esac
 case "$SUB_URL" in
   http://*|https://*) ;;
   *) die "Укажите ссылку подписки: sh -s -- 'https://...'" ;;
@@ -780,6 +788,12 @@ ui_install() {  # ui_install ССЫЛКА
 }
 
 case "$1" in
+  devices)
+    /usr/bin/connecta-ks.sh devices | jq -r '.devices[] |
+      [if .direct then "Без VPN" else "Общие правила" end, .mac, .ip, .name] | @tsv' ;;
+  bypass|restore)
+    [ "$#" = 2 ] || { echo "Пример: connecta $1 02:11:22:33:44:55"; exit 1; }
+    exec /usr/bin/connecta-ks.sh "$1" "$2" ;;
   add)
     [ -n "$2" ] || { echo "Пример: connecta add sberbank.ru"; exit 1; }
     shift
@@ -846,11 +860,11 @@ case "$1" in
       on)
         if [ -f /etc/xray-sub/plan-off ]; then echo "VPN сейчас выключен из-за тарифа — защита включится после его продления."
         elif ! vpn_on; then echo "VPN сейчас не запущен: включение отрежет интернет. Сначала запустите VPN (/etc/init.d/clash start)."; exit 1; fi
-        touch "$CF/killswitch"; /etc/init.d/connecta-ks enable 2>/dev/null; /usr/bin/connecta-ks.sh apply
-        echo "Защита включена: если VPN не работает, устройства остаются без интернета."
+        touch "$CF/killswitch"; /etc/init.d/connecta-ks enable 2>/dev/null; /usr/bin/connecta-ks.sh apply || exit 1
+        echo "Защита включена для устройств по общим правилам. Исключения по MAC работают напрямую."
         echo "Выключить: connecta killswitch off" ;;
       off)
-        rm -f "$CF/killswitch"; /usr/bin/connecta-ks.sh apply; /etc/init.d/connecta-ks disable 2>/dev/null
+        rm -f "$CF/killswitch"; /usr/bin/connecta-ks.sh apply || exit 1
         echo "Защита выключена." ;;
       ""|status)
         if [ ! -f "$CF/killswitch" ]; then echo "Защита «нет VPN — нет интернета»: выключена. Включить: connecta killswitch on"
@@ -914,6 +928,9 @@ case "$1" in
     echo "connecta add <сайт или IP> — сайт или адрес пойдёт без VPN"
     echo "connecta del <сайт>        — снова через VPN"
     echo "connecta list              — список исключений"
+    echo "connecta devices           — устройства домашней сети и их режимы"
+    echo "connecta bypass <MAC>      — без VPN и защиты для этого устройства"
+    echo "connecta restore <MAC>     — вернуть общие правила устройства"
     echo "connecta sub2 <ссылка>     — подключить вторую подписку (другого провайдера)"
     echo "connecta sub2 off          — отключить вторую подписку"
     echo "connecta update            — обновить скрипт с GitHub прямо сейчас"
@@ -930,34 +947,219 @@ esac
 EOC
 chmod +x /usr/bin/connecta
 
-# ---------- 5b2. Защита «нет VPN — нет интернета» (connecta killswitch on) ----------
-# Отдельная таблица nft. Когда VPN работает, трафик устройств перехватывается Mihomo (TPROXY) и в
-# пересылку роутера не попадает. Если перехват пропал (ядро остановлено/упало) — трафик в интернет блокируется.
+# ---------- 5b2. Исключения по MAC и защита «нет VPN — нет интернета» ----------
+# SSClash подменяет upstream общего dnsmasq на 127.0.0.1#7874. Для запросов к
+# роутеру от выбранных клиентов нужен отдельный DNS без этого upstream и DHCP.
+put /etc/init.d/connecta-dns <<'EODNS'
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+start_service() {
+  local lan domain resolv server noresolv
+  lan=$(uci -q get network.lan.device)
+  domain=$(uci -q get 'dhcp.@dnsmasq[0].domain')
+  resolv=$(uci -q get 'dhcp.@dnsmasq[0].resolvfile')
+  [ -n "$resolv" ] || resolv=/tmp/resolv.conf.d/resolv.conf.auto
+  # Во время ранней загрузки netifd может ещё не создать каталог.
+  [ "$resolv" != /tmp/resolv.conf.d/resolv.conf.auto ] || mkdir -p /tmp/resolv.conf.d
+  noresolv=$(sed -n 's/^NORESOLV=//p' /opt/clash/.dns_backup 2>/dev/null)
+  procd_open_instance
+  procd_set_param command /usr/sbin/dnsmasq -k -C /dev/null -p 10553 \
+    --pid-file=/var/run/connecta-dns.pid --user=dnsmasq --interface="${lan:-br-lan}" --except-interface=lo \
+    --server="/${domain:-lan}/127.0.0.1#53" --server=//127.0.0.1#53 \
+    --server=/in-addr.arpa/ip6.arpa/127.0.0.1#53 --stop-dns-rebind
+  if [ "$noresolv" = 1 ]; then
+    procd_append_param command --no-resolv
+  else
+    procd_append_param command "--resolv-file=$resolv"
+  fi
+  for server in $(uci -q get 'dhcp.@dnsmasq[0].server'); do
+    case "$server" in *127.0.0.1#7874*) continue ;; esac
+    procd_append_param command "--server=$server"
+  done
+  procd_set_param respawn 3600 5 5
+  procd_close_instance
+}
+EODNS
+
 put /usr/bin/connecta-ks.sh <<'EOK'
 #!/bin/sh
-# connecta-ks.sh apply — привести защиту в соответствие с настройками; off — снять
-T=connecta_ks
+CF=/etc/connecta
+LIST=$CF/devices.list
 LAN=$(uci -q get network.lan.device); [ -n "$LAN" ] || LAN=br-lan
-case "$1" in
-  off|stop) nft delete table inet $T 2>/dev/null; exit 0 ;;
-esac
-# Защита выключена или VPN выключен из-за тарифа (тогда интернет должен идти напрямую) — правила не нужны
-if [ ! -f /etc/connecta/killswitch ] || [ -f /etc/xray-sub/plan-off ]; then
-  nft delete table inet $T 2>/dev/null; exit 0
-fi
-nft -f - <<EONFT
-add table inet $T
-delete table inet $T
-table inet $T {
+case "$LAN" in *[!a-zA-Z0-9._:-]*) echo "Проверьте network.lan.device"; exit 1 ;; esac
+MAC_RE='^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$'
+dns_running() {
+  pid=$(cat /var/run/connecta-dns.pid 2>/dev/null)
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = dnsmasq ] &&
+    tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep -qFx -- '--pid-file=/var/run/connecta-dns.pid'
+}
+
+# IP только для отображения. Аренда DHCP не гарантирует присутствия в сети.
+devices() {
+  leases=$(uci -q get 'dhcp.@dnsmasq[0].leasefile')
+  # Один файл dnsmasq может содержать и аренды из гостевых сетей.
+  nets=$(ip -4 addr show dev "$LAN" 2>/dev/null | awk '$1=="inet" {printf "%s ",$2}')
+  active=false
+  if dns_running && nft list table inet connecta_devices >/dev/null 2>&1; then active=true; fi
+  {
+    awk -v now="$(date +%s)" -v nets="$nets" '
+      function addr(ip, oct) {
+        split(ip,oct,"[.]")
+        return ((oct[1]*256+oct[2])*256+oct[3])*256+oct[4]
+      }
+      BEGIN {n=split(nets,net," ")}
+      NF>=4 && ($1==0 || $1>now) {
+        for(i=1;i<=n;i++) {
+          split(net[i],cidr,"/")
+          size=1
+          for(bit=cidr[2];bit<32;bit++) size*=2
+          if(int(addr($3)/size)==int(addr(cidr[1])/size)) break
+        }
+        if(!n || i<=n) print tolower($2), "lease", $3, $4
+      }' "${leases:-/tmp/dhcp.leases}" 2>/dev/null
+    ip neigh show dev "$LAN" 2>/dev/null | awk '
+      !/FAILED|INCOMPLETE/ {for(i=2;i<NF;i++) if($i=="lladdr") print tolower($(i+1)), "neighbor", $1}'
+    awk '{print $1, "saved"}' "$LIST" 2>/dev/null
+  } | awk -v re="$MAC_RE" '$1 ~ re && $1!="00:00:00:00:00:00"' |
+    jq -Rn --argjson active "$active" '
+      [inputs | split(" ")] | group_by(.[0]) | map(
+        (map(select(.[1]=="lease")) | last) as $lease |
+        (map(select(.[1]=="neighbor") | .[2])) as $ips |
+        {mac:.[0][0], direct:any(.[][1]; .=="saved"),
+         name:($lease[3] | if .=="*" or .==null then "" else . end),
+         ip: (($ips | map(select(contains(":")|not)) | first) // $lease[2] // $ips[0] // "")}
+      ) | sort_by((.direct|not), .name, .mac) | {devices:., active:$active}'
+}
+
+# Обе таблицы обновляются одной транзакцией. Возврат из forward здесь
+# не отменяет обычную фильтрацию в fw4. SSClash пропускает routing-mark 2
+# в CLASH_MARK до блокировки QUIC и установки метки TPROXY (priority -150).
+rules() {
+  echo 'add table inet connecta_devices'
+  echo 'delete table inet connecta_devices'
+  echo 'add table inet connecta_ks'
+  echo 'delete table inet connecta_ks'
+  skip=''
+  if [ -n "$macs" ]; then
+    skip="iifname \"$LAN\" ether saddr { $macs } counter return"
+    cat <<EONFT
+table inet connecta_devices {
+  set clients {
+    type ether_addr
+    elements = { $macs }
+  }
+  chain before_clash {
+    type filter hook prerouting priority -151; policy accept;
+    iifname "$LAN" ether saddr @clients counter meta mark set 2
+  }
+  chain dns_out {
+    type route hook output priority -151; policy accept;
+    meta skuid $dns_uid meta l4proto { tcp, udp } th dport 53 counter meta mark set 2
+  }
+  chain dns_lan {
+    type nat hook prerouting priority -105; policy accept;
+    iifname "$LAN" ether saddr @clients fib daddr type local meta l4proto { tcp, udp } th dport 53 counter redirect to :10553
+  }
+  chain dns_input {
+    type filter hook input priority -10; policy accept;
+    meta l4proto { tcp, udp } th dport 10553 ct status dnat iifname "$LAN" ether saddr @clients return
+    meta l4proto { tcp, udp } th dport 10553 drop
+  }
+}
+EONFT
+  fi
+  if [ -f "$CF/killswitch" ] && [ ! -f /etc/xray-sub/plan-off ]; then
+    cat <<EONFT
+table inet connecta_ks {
   chain forward {
     type filter hook forward priority -10; policy accept;
+    $skip
     iifname "$LAN" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } counter reject
     iifname "$LAN" ip6 daddr != { fc00::/7, fe80::/10, ff00::/8 } counter reject
   }
 }
 EONFT
+  fi
+}
+
+apply_rules() {
+  macs=''
+  if [ -s "$1" ]; then
+    macs=$(awk -v re="$MAC_RE" '
+      $0 !~ re || $0=="00:00:00:00:00:00" {exit 1}
+      {printf "%s%s", (NR>1 ? ", " : ""), $0}' "$1") || { echo "Ошибка в $LIST"; return 1; }
+    [ -n "$macs" ] || return 1
+    dns_uid=$(awk -F: '$1=="dnsmasq" && $3~/^[0-9]+$/ {print $3; exit}' /etc/passwd)
+    [ -n "$dns_uid" ] || { echo "Не найден пользователь dnsmasq."; return 1; }
+    if ! dns_running; then
+      /etc/init.d/connecta-dns start || return 1
+      n=0
+      while ! dns_running; do
+        if [ "$n" -ge 4 ]; then
+          /etc/init.d/connecta-dns stop 2>/dev/null
+          echo "Не запустился DNS для устройств. Проверьте порт 10553 и logread."
+          return 1
+        fi
+        sleep 1; n=$((n+1))
+      done
+    fi
+  fi
+  rules | nft -f - || return 1
+  if [ -z "$macs" ] && { dns_running || [ -s "$LIST" ]; }; then /etc/init.d/connecta-dns stop; fi
+  return 0
+}
+
+case "$1" in
+  devices) devices; exit $? ;;
+  off|stop) nft delete table inet connecta_ks 2>/dev/null; exit 0 ;;
+  bypass|restore)
+    mac=$(printf '%s' "$2" | tr A-F a-f)
+    if [ "${#mac}" != 17 ] || [ "$mac" = 00:00:00:00:00:00 ] || ! printf '%s\n' "$mac" | grep -Eq "$MAC_RE"; then
+      echo "Введите MAC устройства, например 02:11:22:33:44:55"; exit 1
+    fi ;;
+  apply) ;;
+  *) exit 1 ;;
+esac
+
+lock=/tmp/connecta-net.lock
+mkdir "$lock" 2>/dev/null || { echo "Правила уже обновляются. Повторите через несколько секунд."; exit 1; }
+tmp="$LIST.new"
+trap 'rm -f "$tmp"; rmdir "$lock"' EXIT
+trap 'exit 1' INT TERM HUP
+if [ "$1" = apply ]; then
+  apply_rules "$LIST" && exit 0
+  # При сбое отдельного DNS на старте защита остальных должна работать.
+  if [ -f "$CF/killswitch" ] && ! nft list table inet connecta_ks >/dev/null 2>&1; then
+    macs=''; rules | nft -f -
+  fi
+  exit 1
+fi
+
+if [ "$1" = bypass ]; then
+  if clash_rules=$(nft list chain inet clash CLASH_MARK 2>/dev/null || nft list chain inet clash mangle 2>/dev/null); then
+    printf '%s\n' "$clash_rules" | grep -Eq 'meta mark (0x0*2|2) (counter .* )?return' ||
+      { echo "В активных правилах SSClash не найден обход по метке 2."; exit 1; }
+  elif ! grep -Eq 'MARK_CLASH_ROUTING.*return|meta mark (0x0*2|2) return' /opt/clash/bin/clash-rules; then
+    echo "Не удалось подтвердить поддержку обхода в SSClash. Проверьте версию и nftables."; exit 1
+  fi
+fi
+umask 077
+if [ -f "$LIST" ]; then
+  awk -v m="$mac" '$0!=m' "$LIST" > "$tmp" || exit 1
+else
+  : > "$tmp" || exit 1
+fi
+if [ "$1" = bypass ]; then echo "$mac" >> "$tmp" || exit 1; fi
+if ! apply_rules "$tmp" || ! mv "$tmp" "$LIST"; then
+  echo "Не удалось применить изменение. Возвращаю предыдущие правила."
+  apply_rules "$LIST" || echo "Проверьте nftables и DNS через logread."
+  exit 1
+fi
+if [ "$1" = bypass ]; then echo "$mac — без VPN и защиты Connecta."
+else echo "$mac — снова по общим правилам Connecta."; fi
+echo "Переподключите устройство, чтобы закрыть старые соединения."
 EOK
-chmod +x /usr/bin/connecta-ks.sh
 put /etc/init.d/connecta-ks <<'EOF'
 #!/bin/sh /etc/rc.common
 START=18
@@ -965,9 +1167,7 @@ STOP=10
 start() { /usr/bin/connecta-ks.sh apply; }
 stop() { /usr/bin/connecta-ks.sh off; }
 EOF
-chmod +x /etc/init.d/connecta-ks
-[ -f /etc/connecta/killswitch ] && /etc/init.d/connecta-ks enable 2>/dev/null
-true
+/etc/init.d/connecta-ks enable
 
 # ---------- 5b3. Страница «Connecta» в LuCI (Службы → Connecta): всё то же самое кнопками ----------
 put /usr/bin/connecta-luci <<'EOL'
@@ -1004,7 +1204,7 @@ is_running() { [ -f "$J/pid" ] && [ ! -f "$J/rc" ] && kill -0 "$(cat "$J/pid")" 
 run() {
   cmd="$1"; shift
   case "$cmd" in
-    abroad|killswitch|password|ui|add|del|update) ;;
+    abroad|killswitch|password|ui|add|del|update|bypass|restore) ;;
     apply) ;;
     *) echo '{"started":false,"error":"unknown command"}'; exit 0 ;;
   esac
@@ -1035,6 +1235,7 @@ status() {
 
 case "$1" in
   state) state ;;
+  devices) /usr/bin/connecta-ks.sh devices ;;
   run) shift; run "$@" ;;
   status) status ;;
   *) echo '{"error":"usage"}' ;;
@@ -1170,13 +1371,57 @@ function randomPassword() {
 	return s;
 }
 
+function deviceSection(data) {
+	var body = E('div');
+	function draw(s) {
+		body.textContent = '';
+		if (!s || !Array.isArray(s.devices)) {
+			body.appendChild(E('p', {}, 'Не удалось прочитать список. Обновите его ещё раз.'));
+			return;
+		}
+		if (!s.active && s.devices.some(function(d) { return d.direct; }))
+			body.appendChild(E('p', { 'style': 'color:crimson' }, 'Исключения сохранены, но правила или DNS не работают. Проверьте /usr/bin/connecta-ks.sh apply по SSH.'));
+		if (!s.devices.length)
+			body.appendChild(E('p', {}, 'Устройства пока не найдены. Подключите устройство к домашней сети и обновите список.'));
+		s.devices.forEach(function(d) {
+			var title = d.name || d.ip || 'Сохранённое устройство';
+			var info = E('div', { 'style': 'flex:1 1 210px;overflow-wrap:anywhere' }, [
+				E('strong', {}, [ document.createTextNode(title) ]),
+				E('div', {}, [ document.createTextNode((d.name && d.ip ? d.ip + ' · ' : '') + d.mac) ])
+			]);
+			body.appendChild(row([
+				info,
+				E('span', { 'style': 'flex:0 1 155px' }, d.direct ? (s.active ? 'Без VPN' : 'Не подтверждено') : 'Общие правила'),
+				btn(d.direct ? 'Вернуть VPN' : 'Отключить VPN', d.direct ? 'cbi-button-action' : '', function() {
+					runJob(d.direct ? 'Вернуть общие правила' : 'Устройство без VPN', [ d.direct ? 'restore' : 'bypass', d.mac ]);
+				})
+			]));
+		});
+	}
+	draw(data);
+	return section('Устройства без VPN',
+		'Отключите VPN для нужного устройства. Оно будет выходить через провайдера даже при включённой защите «нет VPN — нет интернета». Выбор сохраняется по MAC-адресу.', [
+			body,
+			row([ btn('Обновить список', '', function(ev) {
+				var button = ev.currentTarget;
+				button.disabled = true;
+				return L.resolveDefault(fs.exec_direct(HELPER, [ 'devices' ], 'json'), null).then(function(s) {
+					button.disabled = false;
+					draw(s);
+				});
+			}) ]),
+			E('p', { 'class': 'cbi-section-descr' }, 'В списке могут остаться недавно отключённые устройства. Если имя совпадает, сверьте MAC в настройках сети устройства.')
+		]);
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
 			L.resolveDefault(fs.exec_direct(HELPER, [ 'state' ], 'json'), null),
 			L.resolveDefault(fs.read(F_DIRECT), ''),
 			L.resolveDefault(fs.read(F_GROUPS), ''),
-			L.resolveDefault(fs.read(F_RULES), '')
+			L.resolveDefault(fs.read(F_RULES), ''),
+			L.resolveDefault(fs.exec_direct(HELPER, [ 'devices' ], 'json'), null)
 		]);
 	},
 
@@ -1218,7 +1463,7 @@ return view.extend({
 		/* ---- Kill switch ---- */
 		var ksText = !st.killswitch ? 'выключена' : (st.ks_active ? 'включена и действует' : 'включена, но сейчас не действует (VPN выключен по тарифу)');
 		var ksSec = section('Защита «нет VPN — нет интернета»',
-			'Если VPN перестал работать, устройства остаются без интернета, а не выходят в сеть напрямую с вашим настоящим адресом.', [
+			'При остановке VPN интернет блокируется для устройств с общими правилами. Устройства из исключений продолжают работать напрямую.', [
 			row([
 				btn(st.killswitch ? 'Выключить защиту' : 'Включить защиту', st.killswitch ? '' : 'cbi-button-action', function() {
 					runJob('Защита «нет VPN — нет интернета»', [ 'killswitch', st.killswitch ? 'off' : 'on' ]);
@@ -1310,7 +1555,7 @@ return view.extend({
 			row([ btn('Проверить обновления', '', function() { runJob('Обновление', [ 'update' ]); }) ])
 		]);
 
-		return E('div', {}, head.concat([ modeSec, ksSec, panelSec, directSec, customSec, updSec ]));
+		return E('div', {}, head.concat([ modeSec, deviceSection(data[4]), ksSec, panelSec, directSec, customSec, updSec ]));
 	},
 
 	handleSave: null,
@@ -1389,7 +1634,8 @@ sh -n "$TMP/install.sh" || { log "Файл обновления $REMOTE повр
 
 log "Обновляю: $LOCAL -> $REMOTE"
 tar -czf "$TMP/backup.tgz" /etc/xray-sub /usr/bin/xray-sub-update.sh /usr/bin/connecta \
-  /usr/bin/connecta-autoupdate.sh /usr/bin/connecta-ks.sh /etc/init.d/xray-sub /etc/init.d/connecta-ks /opt/clash/config.yaml /etc/crontabs/root 2>/dev/null
+  /usr/bin/connecta-autoupdate.sh /usr/bin/connecta-ks.sh /etc/init.d/xray-sub /etc/init.d/connecta-ks /etc/init.d/connecta-dns \
+  /usr/bin/connecta-luci /www/luci-static/resources/view/connecta/main.js /opt/clash/config.yaml /etc/crontabs/root 2>/dev/null
 
 ok=0
 if sh "$TMP/install.sh" "$SUB_URL" > "$TMP/install.log" 2>&1; then
@@ -1422,6 +1668,7 @@ if [ "$ok" = 1 ]; then
 else
   log "Версия $REMOTE не прошла проверку — откатываю. Лог: $TMP/install.log"
   tar -xzf "$TMP/backup.tgz" -C /
+  /usr/bin/connecta-ks.sh apply
   echo "$REMOTE" > "$DIR/skip-version"
   /etc/init.d/cron restart 2>/dev/null
   /etc/init.d/xray-sub restart 2>/dev/null
@@ -1475,7 +1722,7 @@ say "Загружаю подписку..."
 set +e
 /usr/bin/xray-sub-update.sh || die "Подписка не загрузилась. Проверьте ссылку и запустите /usr/bin/xray-sub-update.sh ещё раз."
 echo "$VERSION" > "$DIR/version"
-/usr/bin/connecta-ks.sh apply 2>/dev/null
+/usr/bin/connecta-ks.sh apply || say "Проверьте правила устройств и защиту: /usr/bin/connecta-ks.sh apply"
 if [ -f "$DIR/plan-off" ]; then
   say "VPN не включён: $(cat "$DIR/plan-off"). Оформите тариф «Роутеры»: $PLAN_URL"
   say "Когда тариф появится, VPN включится сам при ближайшем обновлении подписки (connecta plan)."
