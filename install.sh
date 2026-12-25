@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026122403
+VERSION=2026122501
 
 # Тариф «Роутеры»: 0 — проверка выключена (работает любая подписка), 1 — включена.
 # Включайте (и повышайте VERSION), когда тариф, бот и объявление для клиентов готовы.
@@ -42,6 +42,9 @@ if [ "$SUB_URL" = "uninstall" ]; then
   nft delete table inet connecta_ks 2>/dev/null || true
   nft delete table inet connecta_devices 2>/dev/null || true
   nft delete table inet connecta_routes 2>/dev/null || true
+  nft delete table netdev connecta_stats 2>/dev/null || true
+  nft delete table inet connecta_stats 2>/dev/null || true
+  rm -f /tmp/connecta-stats.info
   /etc/init.d/connecta-dns stop 2>/dev/null || true
   rm -f /etc/init.d/connecta-dns
   /etc/init.d/connecta-ks disable 2>/dev/null || true
@@ -850,7 +853,12 @@ case "$1" in
   devices)
     /usr/bin/connecta-ks.sh devices | jq -r '.devices[] |
       [if .direct then "Без VPN" elif .country then .country + (if .missing then " (нет в подписке)" else "" end)
-       else "Общие правила" end, .mac, .ip, .name] | @tsv' ;;
+       else "Общие правила" end, .mac, .ip, .name,
+       (if .online then "Онлайн" else "Офлайн" end), (.download // "-"), (.upload // "-"),
+       (.profiles | join(", "))] | @tsv' ;;
+  rename)
+    [ "$#" -ge 3 ] && [ "$#" -le 4 ] || { echo "connecta rename MAC 'Имя' [auto|phone|pc|tv|tablet|console|other]"; exit 1; }
+    exec /usr/bin/connecta-ks.sh rename "$2" "$3" "$4" ;;
   countries)
     /usr/bin/connecta-ks.sh devices | jq -r '.countries[]' ;;
   country)
@@ -994,6 +1002,7 @@ case "$1" in
     echo "connecta del <сайт>        — снова через VPN"
     echo "connecta list              — список исключений"
     echo "connecta devices           — устройства домашней сети и их режимы"
+    echo "connecta rename <MAC> 'Имя' — имя устройства в Connecta (пустая строка сбрасывает имя)"
     echo "connecta countries         — список стран из основной подписки"
     echo "connecta country <MAC> 'название' — выбрать страну для устройства"
     echo "connecta bypass <MAC>      — без VPN и защиты для этого устройства"
@@ -1052,6 +1061,7 @@ put /usr/bin/connecta-ks.sh <<'EOK'
 #!/bin/sh
 CF=/etc/connecta
 LIST=$CF/devices.list
+LABELS=$CF/device-names.json
 LAN=$(uci -q get network.lan.device); [ -n "$LAN" ] || LAN=br-lan
 case "$LAN" in *[!a-zA-Z0-9._:-]*) echo "Проверьте network.lan.device"; exit 1 ;; esac
 MAC_RE='^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$'
@@ -1066,9 +1076,139 @@ dns_running() {
     tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep -qFx -- '--pid-file=/var/run/connecta-dns.pid'
 }
 
-# IP только для отображения. Аренда DHCP не гарантирует присутствия в сети.
-devices() {
+# Статистика хранится только в ядре. Смена страны и пересборка правил
+# не должны её сбрасывать. Для старых ядер без egress — приём по IP.
+stats_init() {
+  STATS=off
+  info=/tmp/connecta-stats.info
+  if [ -r "$info" ]; then
+    read -r family iface since < "$info"
+    case "$family" in
+      inet|netdev)
+        if [ "$iface" = "$LAN" ] && nft list chain "$family" connecta_stats from_lan 2>/dev/null | grep -q 'hook '; then
+          STATS=$family
+          return 0
+        fi ;;
+    esac
+  fi
+  ip link show dev "$LAN" >/dev/null 2>&1 || return 1
+  # Создание в одной транзакции. При отсутствии поддержки не трогаем fw4 и VPN.
+  if nft -f - 2>/dev/null <<EONFT
+add table netdev connecta_stats
+delete table netdev connecta_stats
+table netdev connecta_stats {
+  set sent { type ether_addr; flags dynamic; size 2048; counter; }
+  set received { type ether_addr; flags dynamic; size 2048; counter; }
+  set recent { type ether_addr; flags dynamic,timeout; timeout 2m; size 2048; }
+  chain from_lan {
+    type filter hook ingress device "$LAN" priority -501; policy accept;
+    ether type { ip, ip6 } update @sent { ether saddr counter } update @recent { ether saddr timeout 2m }
+  }
+  chain to_lan {
+    type filter hook egress device "$LAN" priority 0; policy accept;
+    ether type { ip, ip6 } update @received { ether daddr counter }
+  }
+}
+EONFT
+  then
+    STATS=netdev
+    nft delete table inet connecta_stats 2>/dev/null || true
+  elif nft -f - 2>/dev/null <<EONFT
+add table inet connecta_stats
+delete table inet connecta_stats
+table inet connecta_stats {
+  set sent { type ether_addr; flags dynamic; size 2048; counter; }
+  set rx4 { type ipv4_addr; flags dynamic; size 2048; counter; }
+  set rx6 { type ipv6_addr; flags dynamic; size 4096; counter; }
+  set recent { type ether_addr; flags dynamic,timeout; timeout 2m; size 2048; }
+  chain from_lan {
+    type filter hook prerouting priority -305; policy accept;
+    iifname "$LAN" update @sent { ether saddr counter } update @recent { ether saddr timeout 2m }
+  }
+  chain to_lan {
+    type filter hook postrouting priority 110; policy accept;
+    oifname "$LAN" update @rx4 { ip daddr counter }
+    oifname "$LAN" update @rx6 { ip6 daddr counter }
+  }
+}
+EONFT
+  then
+    STATS=inet
+    nft delete table netdev connecta_stats 2>/dev/null || true
+  else
+    return 1
+  fi
+  since=$(date +%s)
+  echo "$STATS $LAN $since" > "$info"
+}
+
+# Текстовый вывод также работает в сборках nft без JSON.
+stats_dump() {
+  [ "$STATS" != off ] || return 0
+  nft -nn list table "$STATS" connecta_stats 2>/dev/null | awk '
+    $1=="set" {kind=$2; next}
+    $1=="}" {kind=""}
+    kind!="" {
+      gsub(/[,{}]/," ")
+      for (i=2; i<=NF; i++) {
+        if ($i=="counter" && $(i+3)=="bytes") print kind,tolower($(i-1)),$(i+4)
+        if (kind=="recent" && ($i=="timeout" || $i=="expires") && $(i-1) ~ /:/) print kind,tolower($(i-1)),1
+      }
+    }'
+}
+
+# Локальная панель. Не передаём в LuCI историю адресов, домены или ключи.
+panel_get() {
+  key=$(head -1 "$CF/secret" 2>/dev/null)
+  set -- "http://127.0.0.1:9090/$1"
+  [ -z "$key" ] || set -- "$@" -H "Authorization: Bearer $key"
+  curl -fs --noproxy '*' -m 2 --max-filesize 2097152 "$@" 2>/dev/null
+}
+
+live_routes() {
+  panel_get connections | jq -ce '
+    select(has("connections")) | (.connections // []) | if type!="array" then empty else
+    [ .[] | select(.metadata.sourceIP and .chains[0]) |
+      {ip:.metadata.sourceIP,via:.chains[0]} ] | unique | group_by(.ip)
+      | map({key:.[0].ip,value:map(.via)}) | from_entries end' 2>/dev/null
+}
+
+default_profile() {
+  panel_get proxies | jq -cr '
+    .proxies as $p |
+    def leaf($n;$depth): if $depth>8 or $n==null then empty
+      elif $p[$n].now then leaf($p[$n].now;$depth+1)
+      elif $p[$n] then $n else empty end;
+    leaf("🛡️ VPN";0)' 2>/dev/null
+}
+
+wifi_macs() {
+  for ap in $(ubus list 'hostapd.*' 2>/dev/null); do
+    ubus -t 1 call "$ap" get_clients 2>/dev/null | jq -r '
+      (.clients // {}) | to_entries[] | select(.value.authorized==true or .value.assoc==true)
+      | .key | ascii_downcase' 2>/dev/null
+  done
+}
+
+devices() (
   catalog
+  umask 077
+  w=$(mktemp -d /tmp/connecta-view.XXXXXX) || exit 1
+  trap 'rm -f "$w/traffic" "$w/live" "$w/wifi"; rmdir "$w"' EXIT
+  stats_init || true
+  stats_dump > "$w/traffic"
+  wifi_macs > "$w/wifi"
+  labels=/dev/null
+  [ ! -r "$LABELS" ] || labels="$LABELS"
+  base=''
+  panel=false
+  : > "$w/live"
+  if [ ! -f /etc/xray-sub/plan-off ] && live_routes > "$w/live"; then
+    panel=true
+    base=$(default_profile)
+  else
+    : > "$w/live"
+  fi
   routed=false
   if [ ! -f /etc/xray-sub/plan-off ] && nft list table inet connecta_routes >/dev/null 2>&1 &&
      nft list chain inet clash proxy >/dev/null 2>&1; then routed=true; fi
@@ -1084,7 +1224,7 @@ devices() {
         return ((oct[1]*256+oct[2])*256+oct[3])*256+oct[4]
       }
       BEGIN {n=split(nets,net," ")}
-      NF>=4 && ($1==0 || $1>now) {
+      NF>=4 && ($1==0 || $1>now) && $3 !~ /^169[.]254[.]/ {
         for(i=1;i<=n;i++) {
           split(net[i],cidr,"/")
           size=1
@@ -1094,22 +1234,52 @@ devices() {
         if(!n || i<=n) print tolower($2), "lease", $3, $4
       }' "${leases:-/tmp/dhcp.leases}" 2>/dev/null
     ip neigh show dev "$LAN" 2>/dev/null | awk '
-      !/FAILED|INCOMPLETE/ {for(i=2;i<NF;i++) if($i=="lladdr") print tolower($(i+1)), "neighbor", $1}'
+      !/FAILED|INCOMPLETE/ && tolower($1) !~ /^(169[.]254[.]|fe[89ab][0-9a-f]:|ff[0-9a-f][0-9a-f]:)/ {
+        for(i=2;i<NF;i++) if($i=="lladdr")
+          print tolower($(i+1)), "neighbor", tolower($1), ($NF=="REACHABLE" ? 1 : 0)
+      }'
     awk 'NF==1 {print $1, "saved"} NF==2 {print $1, "country", $2}' "$LIST" 2>/dev/null
+    jq -r 'keys[] + " named"' "$labels" 2>/dev/null
   } | awk -v re="$MAC_RE" '$1 ~ re && $1!="00:00:00:00:00:00"' |
-    jq -Rn --argjson active "$active" --argjson routed "$routed" --argjson catalog "$countries" '
+    jq -Rn --argjson active "$active" --argjson routed "$routed" --argjson catalog "$countries" \
+      --argjson panel "$panel" --arg base "$base" --slurpfile live "$w/live" \
+      --rawfile traffic "$w/traffic" --rawfile wifi "$w/wifi" --slurpfile labels "$labels" \
+      --arg stats "$STATS" --arg since "$since" '
       ($catalog|map(.name)) as $names |
-      [inputs | split(" ")] | group_by(.[0]) | map(
-        (map(select(.[1]=="lease")) | last) as $lease |
-        (map(select(.[1]=="neighbor") | .[2])) as $ips |
+      ($wifi|split("\n")) as $stations |
+      (reduce ($traffic | split("\n")[] | select(length>0) | split(" ")) as $item
+        ({}; .[$item[0]][$item[1]]=($item[2]|tonumber))) as $meter |
+      [inputs | split(" ")] as $rows |
+      # Если DHCP ещё помнит старый MAC, отдаём активный IP только его текущему владельцу.
+      (reduce ($rows[] | select(.[1]=="neighbor")) as $r
+        ({}; .[$r[2]]=$r[0])) as $owners |
+      $rows | group_by(.[0]) | map(
+        .[0][0] as $mac |
+        ($labels[0][$mac] // {}) as $prefs |
+        (map(select(.[1]=="lease" and (($owners[.[2]] // .[0])==.[0]))) | last) as $lease |
+        (map(select(.[1]=="neighbor")) | sort_by(.[3]!="1") | map(.[2])) as $ips |
+        (($ips+[$lease[2]]) | map(select(.!=null)) | unique) as $addresses |
         (map(select(.[1]=="country") | .[2] | try @base64d) | first) as $country |
-        {mac:.[0][0], direct:any(.[][1]; .=="saved"),
+        (if $lease[3]=="*" then "" else ($lease[3] // "") end) as $host |
+        ([$addresses[] as $ip | $live[0][$ip][]?] | unique) as $paths |
+        (any(.[]; .[1]=="neighbor" and .[3]=="1") or ($stations|index($mac))!=null
+          or $meter.recent[$mac]==1) as $online |
+        {mac:$mac, direct:any(.[][1]; .=="saved"),
          country:$country, missing:($country!=null and ($names|index($country))==null),
-         name:($lease[3] | if .=="*" or .==null then "" else . end),
+         name:(if ($prefs.name // "")!="" then $prefs.name else $host end),
+         alias:($prefs.name // ""), hostname:$host, icon:($prefs.icon // "auto"),
+         online:$online, profiles:($paths - ["DIRECT","REJECT","REJECT-DROP"]),
+         directNow:($paths|index("DIRECT")!=null),
+         upload:(if $stats!="off" then $meter.sent[$mac] // 0 else null end),
+         download:(if $stats=="netdev" then $meter.received[$mac] // 0
+           elif $stats=="inet" and ($addresses|length)>0 then
+             ([$addresses[] as $a | $meter.rx4[$a] // $meter.rx6[$a] // 0] | add)
+           else null end),
          ip: (($ips | map(select(contains(":")|not)) | first) // $lease[2] // $ips[0] // "")}
-      ) | sort_by((.direct|not), (.country==null), .name, .mac)
-        | {devices:., countries:$names, active:$active, routed:$routed}'
-}
+      ) | sort_by((.online|not), (.direct|not), (.country==null), .name, .mac)
+        | {devices:., countries:$names, active:$active, routed:$routed,
+           panel:$panel, defaultProfile:$base, stats:$stats, since:($since|tonumber? // 0)}'
+)
 
 # Все таблицы обновляются одной транзакцией. Возврат из forward здесь
 # не отменяет обычную фильтрацию в fw4. SSClash пропускает routing-mark 2
@@ -1233,7 +1403,7 @@ apply_rules() {
 case "$1" in
   devices) devices; exit $? ;;
   off|stop) nft delete table inet connecta_ks 2>/dev/null; exit 0 ;;
-  bypass|restore|country)
+  bypass|restore|country|rename)
     mac=$(printf '%s' "$2" | tr A-F a-f)
     if [ "${#mac}" != 17 ] || [ "$mac" = 00:00:00:00:00:00 ] || ! printf '%s\n' "$mac" | grep -Eq "$MAC_RE"; then
       echo "Введите MAC устройства, например 02:11:22:33:44:55"; exit 1
@@ -1247,7 +1417,26 @@ mkdir "$lock" 2>/dev/null || { echo "Правила уже обновляютс�
 tmp="$LIST.new"
 trap 'rm -f "$tmp"; rmdir "$lock"' EXIT
 trap 'exit 1' INT TERM HUP
+if [ "$1" = rename ]; then
+  case "$4" in ''|auto|phone|pc|tv|tablet|console|other) ;; *) echo "Неизвестный тип устройства."; exit 1 ;; esac
+  umask 077
+  tmp="$LABELS.new"
+  source_file=/dev/null
+  [ ! -f "$LABELS" ] || source_file="$LABELS"
+  jq -ecs --arg mac "$mac" --arg name "$3" --arg icon "$4" '
+    if ($name|length)>48 or any($name|explode[]; .<32 or (.>=127 and .<=159))
+      then error("invalid name") else . end |
+    (.[0] // {}) |
+    (if $icon=="" then (.[$mac].icon // "auto") else $icon end) as $kind |
+    if $name=="" and $kind=="auto" then del(.[$mac])
+    else .[$mac]={name:$name, icon:$kind} end
+  ' "$source_file" > "$tmp" 2>/dev/null || { echo "Проверьте имя (до 48 символов) и файл имён устройств."; exit 1; }
+  mv "$tmp" "$LABELS" || exit 1
+  echo "Имя и тип устройства сохранены в Connecta."
+  exit 0
+fi
 if [ "$1" = apply ]; then
+  stats_init || true
   apply_rules "$LIST" && exit 0
   # При сбое отдельного DNS на старте защита остальных должна работать.
   if [ -f "$CF/killswitch" ] && ! nft list table inet connecta_ks >/dev/null 2>&1; then
@@ -1335,7 +1524,7 @@ is_running() { [ -f "$J/pid" ] && [ ! -f "$J/rc" ] && kill -0 "$(cat "$J/pid")" 
 run() {
   cmd="$1"; shift
   case "$cmd" in
-    abroad|killswitch|password|ui|add|del|update|bypass|restore|country) ;;
+    abroad|killswitch|password|ui|add|del|update|bypass|restore|country|rename) ;;
     apply) ;;
     *) echo '{"started":false,"error":"unknown command"}'; exit 0 ;;
   esac
@@ -1502,26 +1691,149 @@ function randomPassword() {
 	return s;
 }
 
+var deviceIcons = {
+	phone: ['Телефон', 'M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2M11 19h2'],
+	pc: ['Компьютер', 'M4 4h16v12H4zM2 19h20M10 16v3m4-3v3'],
+	tv: ['Телевизор', 'M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2M8 19l-2 3m10-3 2 3M9 2l3 3 3-3'],
+	tablet: ['Планшет', 'M5 2h14a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1M11 19h2'],
+	console: ['Приставка', 'M8 6h8c3 0 4 2 5 6l1 5c0 3-3 4-5 1l-2-2H9l-2 2c-2 3-5 2-5-1l1-5c1-4 2-6 5-6M6 11h4m-2-2v4m7-1h.1M17 10h.1'],
+	other: ['Устройство', 'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3']
+};
+
+function deviceIcon(d) {
+	if (Object.prototype.hasOwnProperty.call(deviceIcons, d.icon)) return d.icon;
+	var name = (d.name + ' ' + d.hostname).toLowerCase();
+	if (/ipad|tablet|планшет|galaxy.tab/.test(name)) return 'tablet';
+	if (/xbox|playstation|nintendo|\bps[345]\b|приставк/.test(name)) return 'console';
+	if (/television|smart.?tv|android.?tv|webos|bravia|телевизор|(^|[^a-z])tv([^a-z]|$)|\bтв\b/.test(name)) return 'tv';
+	if (/phone|pixel|redmi|galaxy|телефон|айфон|смартфон/.test(name)) return 'phone';
+	if (/desktop|laptop|macbook|imac|windows|ноутбук|компьютер|(^|[^a-z])pc([^a-z]|$)/.test(name)) return 'pc';
+	return 'other';
+}
+
+function deviceGlyph(path, size) {
+	var ns = 'http://www.w3.org/2000/svg';
+	var svg = document.createElementNS(ns, 'svg'), p = document.createElementNS(ns, 'path');
+	svg.setAttribute('viewBox', '0 0 24 24');
+	svg.setAttribute('width', size); svg.setAttribute('height', size);
+	svg.setAttribute('aria-hidden', 'true');
+	p.setAttribute('d', path); p.setAttribute('fill', 'none'); p.setAttribute('stroke', 'currentColor');
+	p.setAttribute('stroke-width', '1.8'); p.setAttribute('stroke-linecap', 'round'); p.setAttribute('stroke-linejoin', 'round');
+	svg.appendChild(p);
+	return svg;
+}
+
+function trafficSize(bytes) {
+	if (bytes == null) return '—';
+	var units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'], n = 0;
+	while (bytes >= 1024 && n < 4) { bytes /= 1024; n++; }
+	return bytes.toFixed(n && bytes < 100 ? 1 : 0).replace('.', ',') + ' ' + units[n];
+}
+
+function editDevice(d) {
+	var input = E('input', { 'class': 'cbi-input-text', 'type': 'text', 'maxlength': 48,
+		'style': 'width:100%', 'value': d.alias || '', 'placeholder': d.hostname || 'Например, телевизор в гостиной' });
+	var icon = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%' },
+		['auto'].concat(Object.keys(deviceIcons)).map(function(k) {
+			var a = { 'value': k };
+			if (k === (d.icon || 'auto')) a.selected = 'selected';
+			return E('option', a, k === 'auto' ? 'Определять автоматически' : deviceIcons[k][0]);
+		}));
+	ui.showModal('Имя и значок устройства', [
+		E('p', {}, [ document.createTextNode([d.hostname, d.ip, d.mac].filter(Boolean).join(' · ')) ]),
+		E('label', {}, [ 'Имя в Connecta', input ]),
+		E('p', { 'class': 'cbi-section-descr' }, 'Оставьте поле пустым, чтобы вернуть исходное имя.'),
+		E('label', {}, [ 'Тип устройства', icon ]),
+		E('div', { 'class': 'right', 'style': 'margin-top:16px' }, [
+			btn('Отмена', '', function() { ui.hideModal(); }), ' ',
+			btn('Сохранить', 'cbi-button-save', function() {
+				return runJob('Имя и значок', [ 'rename', d.mac, input.value.trim(), icon.value ]);
+			})
+		])
+	]);
+	input.focus();
+}
+
 function deviceSection(data) {
-	var body = E('div');
+	var css = [
+		'.ca-dev{container-type:inline-size;font-size:inherit}',
+		'.ca-dev .ca-line{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) minmax(154px,.88fr) minmax(250px,1.42fr);gap:12px;align-items:center;border-bottom:1px solid rgba(128,140,159,.22);padding:13px 4px}',
+		'.ca-dev .ca-id,.ca-dev .ca-choice,.ca-dev .ca-title,.ca-dev .ca-top{display:flex;align-items:center;gap:8px;min-width:0}',
+		'.ca-dev .ca-title{gap:4px}.ca-dev .ca-title strong{overflow-wrap:anywhere}',
+		'.ca-dev .ca-top{justify-content:space-between;flex-wrap:wrap;padding:6px 0 10px}',
+		'.ca-dev .ca-glyph{display:grid;place-items:center;flex:none;width:36px;height:36px;border-radius:10px;background:rgba(65,126,207,.12);color:#4282cd}',
+		'.ca-dev .ca-edit{background:transparent;box-shadow:none;padding:4px;border:0;color:inherit;opacity:.7;cursor:pointer;line-height:1}',
+		'.ca-dev .ca-edit:hover{opacity:1;color:#3681d3}.ca-dev .ca-status{display:flex;gap:5px;align-items:center;font-size:.92em}',
+		'.ca-dev .ca-status:before{content:"";width:7px;height:7px;border-radius:50%;background:#929ba7}.ca-dev .ca-on:before{background:#18aa71}',
+		'.ca-dev .ca-muted{opacity:.76;font-size:.91em;line-height:1.55}.ca-dev .ca-change{overflow-wrap:anywhere;min-width:0;line-height:1.5}',
+		'.ca-dev .ca-choice select{flex:1 1 0%;min-width:0;width:0;max-width:none}.ca-dev .ca-choice button{flex:none}',
+		'.ca-dev .ca-stats{font-variant-numeric:tabular-nums;line-height:1.55}.ca-dev .ca-info{overflow-wrap:anywhere;min-width:0}',
+		'.ca-dev .ca-head{opacity:.72;font-size:.92em;padding:8px 4px;background:rgba(128,140,159,.07)}',
+		'.ca-dev .ca-warning{color:#bb6314;padding:5px 0}.ca-dev .ca-note{opacity:.78;line-height:1.5;margin:10px 0 0;font-size:.94em}',
+		'@container (max-width:850px){.ca-dev .ca-line{grid-template-columns:minmax(0,1fr) minmax(248px,1fr)}.ca-dev .ca-head{display:none}}',
+		'@container (max-width:545px){.ca-dev .ca-line{grid-template-columns:minmax(0,1fr);gap:8px;padding:14px 0}.ca-dev .ca-stats{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px}}'
+	].join('\n');
+	var body = E('div'), totals = E('strong'), note = E('p', { 'class': 'ca-note' });
+	var refresh = btn('Обновить список', '', function() { return loadDevices(true); });
+	var root = E('div', { 'class': 'ca-dev' }, [
+		E('style', {}, [ document.createTextNode(css) ]), E('div', { 'class': 'ca-top' }, [totals,refresh]), body, note
+	]);
+	function textNode(tag, cls, value) {
+		return E(tag, { 'class': cls }, [ document.createTextNode(value) ]);
+	}
+	function warning(t) { body.appendChild(textNode('div', 'ca-warning', t)); }
+	function connection(s, d) {
+		var paths = d.profiles || [], main = 'Нет соединений', sub = '';
+		if (!d.online) main = 'Офлайн';
+		else if (paths.length) {
+			main = paths.join(' · ');
+			sub = d.directNow ? 'VPN и прямой доступ' : 'Активный профиль VPN';
+		} else if (d.direct && s.active) main = 'Без VPN';
+		else if (!s.panel) main = 'Нет данных от Mihomo';
+		else if (d.directNow) main = 'Прямой доступ';
+		if (!paths.length && !d.direct && d.online && s.panel) {
+			if (d.country && !d.missing && s.routed) sub = 'Назначено · ' + d.country;
+			else if (s.defaultProfile) sub = 'Общий профиль · ' + s.defaultProfile;
+		}
+		return E('div', { 'class': 'ca-change' }, [textNode('div', '', main), textNode('div', 'ca-muted', sub)]);
+	}
 	function draw(s) {
 		body.textContent = '';
 		if (!s || !Array.isArray(s.devices)) {
-			body.appendChild(E('p', {}, 'Не удалось прочитать список. Обновите его ещё раз.'));
+			totals.textContent = 'Устройства';
+			warning('Не удалось получить данные. Обновите список.');
 			return;
 		}
+		var online = s.devices.filter(function(d) { return d.online; }).length;
+		totals.textContent = 'Онлайн ' + online + ' из ' + s.devices.length;
+		var since = s.since > 1600000000 ? new Date(s.since * 1000).toLocaleString('ru-RU', {day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : 'запуска счётчиков';
+		note.textContent = (s.stats === 'off' ? 'Счётчики недоступны на этом роутере. ' :
+			'Трафик через роутер с ' + since + ', включая прямые соединения. ' +
+			(s.stats === 'inet' ? 'Полученный трафик оценён по текущим IP. ' : '')) +
+			'Статус учитывает Wi-Fi и недавнюю активность. Данные обновляются каждые 20 секунд.';
 		if (!s.active && s.devices.some(function(d) { return d.direct; }))
-			body.appendChild(E('p', { 'style': 'color:crimson' }, 'Исключения сохранены, но правила или DNS не работают. Проверьте /usr/bin/connecta-ks.sh apply по SSH.'));
-		if (!s.devices.length)
-			body.appendChild(E('p', {}, 'Устройства пока не найдены. Подключите устройство к домашней сети и обновите список.'));
+			warning('Режим «Без VPN» не подтверждён. Проверьте правила и DNS.');
+		if (!s.devices.length) {
+			warning('Подключите устройство к домашней сети и обновите список.');
+			return;
+		}
 		var countries = s.countries || [];
-		if (!countries.length)
-			body.appendChild(E('p', {}, 'В основной подписке нет доступных стран. Обновите подписку или выберите общие правила.'));
+		if (!countries.length) warning('В основной подписке нет доступных стран. Обновите подписку или выберите общие правила.');
+		body.appendChild(E('div', { 'class': 'ca-line ca-head' },
+			['Устройство', 'Сейчас', 'Трафик', 'Маршрут'].map(function(t) { return textNode('strong', '', t); })));
 		s.devices.forEach(function(d) {
 			var title = d.name || d.ip || 'Сохранённое устройство';
-			var info = E('div', { 'style': 'flex:1 1 210px;overflow-wrap:anywhere' }, [
-				E('strong', {}, [ document.createTextNode(title) ]),
-				E('div', {}, [ document.createTextNode((d.name && d.ip ? d.ip + ' · ' : '') + d.mac) ])
+			var kind = deviceIcons[deviceIcon(d)];
+			var edit = E('button', { 'type': 'button', 'title': 'Имя и значок', 'aria-label': 'Изменить имя и значок ' + d.mac,
+				'class': 'ca-edit', 'click': function() { editDevice(d); } },
+				[deviceGlyph('M4 16 16 4l4 4L8 20l-5 1zM14 6l4 4', 15)]);
+			var info = E('div', { 'class': 'ca-id' }, [
+				E('span', { 'class': 'ca-glyph', 'title': kind[0] }, [deviceGlyph(kind[1], 22)]),
+				E('div', { 'class': 'ca-info' }, [
+					E('div', { 'class': 'ca-title' }, [ textNode('strong','',title), edit ]),
+					textNode('div', 'ca-status' + (d.online ? ' ca-on' : ''), (d.online ? 'Онлайн' : 'Офлайн') + (d.name && d.ip ? ' · ' + d.ip : '')),
+					textNode('div','ca-muted',d.mac)
+				])
 			]);
 			var current = d.direct ? 'direct' : (d.country ? 'vpn:' + d.country : 'default');
 			function option(value, label) {
@@ -1534,7 +1846,6 @@ function deviceSection(data) {
 			if (d.missing) options.push(option(current, d.country + ' (нет в подписке)'));
 			var select = E('select', {
 				'class': 'cbi-input-select', 'aria-label': 'Маршрут для ' + d.mac,
-				'style': 'flex:1 1 215px;min-width:0;max-width:100%',
 				'change': function() { save.disabled = select.value === current; }
 			}, options);
 			var save = btn('Применить', 'cbi-button-save', function() {
@@ -1544,27 +1855,36 @@ function deviceSection(data) {
 				return runJob('Страна для устройства', [ 'country', d.mac, select.value.slice(4) ]);
 			});
 			save.disabled = true;
-			body.appendChild(row([ info, select, save ]));
+			var sum = d.download == null || d.upload == null ? null : d.download + d.upload;
+			var meter = E('div', { 'class':'ca-stats', 'title':'↓ Получено · ↑ Отправлено' }, [
+				textNode('strong','',trafficSize(sum)),
+				textNode('div','ca-muted','↓ ' + trafficSize(d.download) + '   ↑ ' + trafficSize(d.upload))
+			]);
+			body.appendChild(E('div', { 'class':'ca-line' }, [ info, connection(s,d), meter,
+				E('div', { 'class':'ca-choice' }, [select,save]) ]));
 			if (d.missing || (d.country && !s.routed))
-				body.appendChild(E('p', { 'style': 'color:crimson' }, d.missing
-					? 'Профиль пропал из подписки. Сейчас действуют общие правила. При его возвращении выбор восстановится.'
-					: 'Выбор сохранён, но сейчас маршрутизация по странам не активна. Проверьте VPN и режим TPROXY.'));
+				warning(d.missing ? 'Профиль пропал из подписки. Пока действуют общие правила. При его возвращении выбор восстановится.'
+					: 'Выбор сохранён, но сейчас маршрутизация по странам не активна. Проверьте VPN и режим TPROXY.');
+		});
+	}
+	function busy() {
+		return body.querySelector('.ca-choice button:not(:disabled)') || body.contains(document.activeElement);
+	}
+	function loadDevices(manual) {
+		if (refresh.disabled || (!manual && (document.hidden || busy()))) return;
+		refresh.disabled = true;
+		return L.resolveDefault(fs.exec_direct(HELPER, [ 'devices' ], 'json'), null).then(function(s) {
+			refresh.disabled = false;
+			if (manual || (s && !busy())) draw(s);
 		});
 	}
 	draw(data);
+	var timer = setInterval(function() {
+		if (!root.isConnected) { clearInterval(timer); return; }
+		loadDevices(false);
+	}, 20000);
 	return section('Устройства и страны',
-		'Выберите страну для VPN-трафика устройства и нажмите «Применить». Сайты и игры с прямым доступом сохранят его. В режиме «Без VPN» устройство выходит через провайдера даже при включённой защите.', [
-			body,
-			row([ btn('Обновить список', '', function(ev) {
-				var button = ev.currentTarget;
-				button.disabled = true;
-				return L.resolveDefault(fs.exec_direct(HELPER, [ 'devices' ], 'json'), null).then(function(s) {
-					button.disabled = false;
-					draw(s);
-				});
-			}) ]),
-			E('p', { 'class': 'cbi-section-descr' }, 'В списке могут остаться недавно отключённые устройства. Если имя совпадает, сверьте MAC в настройках сети устройства.')
-		]);
+		'Выберите страну и нажмите «Применить». В режиме «Без VPN» устройство выходит через провайдера даже при включённой защите.', [root]);
 }
 
 return view.extend({
