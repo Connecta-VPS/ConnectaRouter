@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026122402
+VERSION=2026122403
 
 # Тариф «Роутеры»: 0 — проверка выключена (работает любая подписка), 1 — включена.
 # Включайте (и повышайте VERSION), когда тариф, бот и объявление для клиентов готовы.
@@ -493,12 +493,15 @@ jq -r --argjson port "$BASE_PORT" '(if type == "array" then . else [.] end)
 INSECURE_DEF='
   def addr: (.settings.vnext[0].address // .settings.address // "");
   def enc: (.settings.vnext[0].users[0].encryption // .settings.encryption // "none");
-  def private_addr: test("^(10\\.|127\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|localhost$)");
+  def private_addr:
+    . == "localhost" or startswith("10.") or startswith("127.") or startswith("192.168.")
+    or (startswith("172.") and (split(".") as $a |
+      ($a | length) >= 3 and any(range(16;32); tostring == $a[1])));
   def insecure: .protocol == "vless"
     and ((.streamSettings.security // "none") | . == "none" or . == "")
     and (enc == "none")
     and ((addr | private_addr) | not);
-  def hy: (.protocol // "" | test("^hysteria")) or ((.streamSettings.network // "") | test("^hysteria"));
+  def hy: (.protocol // "" | startswith("hysteria")) or ((.streamSettings.network // "") | startswith("hysteria"));
 '
 SKIPPED=$(jq -r "$INSECURE_DEF"' (if type == "array" then . else [.] end)
   | [ .[] | (.remarks // "?") as $r | (.outbounds // [])[] | select(insecure) | "\($r) → \(addr)" ] | unique | .[]' "$TMP_DIR/raw" 2>/dev/null)
@@ -621,6 +624,12 @@ jq -r --argjson port "$BASE_PORT" '(if type == "array" then . else [.] end)
 # Сохраняем порты прежних имён, даже если подписка поменяла порядок профилей.
 old=$(sed -n 's/^# connecta-countries //p' "$CLASH_CONF" 2>/dev/null | head -1)
 jq -c --argjson old "${old:-[]}" --slurpfile xray "$TMP_DIR/config.json" '
+  # Стандартный jq в OpenWrt собран без Oniguruma. Имя для сравнения
+  # приводим к нижнему регистру, исходное имя профиля не изменяем.
+  def automatic:
+    ascii_downcase | explode | map(if .>=1040 and .<=1071 then .+32 else . end) | implode
+    | contains("авто-выбор") or contains("авто выбор") or contains("автовыбор")
+      or contains("auto-select") or contains("auto select") or contains("autoselect");
   # Не предлагать как VPN профили, в которых после фильтрации остались
   # только локальные выходы, например из-за неподдерживаемого протокола.
   ([$xray[0].outbounds[] |
@@ -629,7 +638,8 @@ jq -c --argjson old "${old:-[]}" --slurpfile xray "$TMP_DIR/config.json" '
   (if type=="array" then . else [.] end)
   | [to_entries[] | .key as $idx | select($usable | index("c\($idx)"))
       | .value.remarks | select(type=="string") | select(length>0 and length<=192)
-      | select(test("[[:cntrl:]]|авто[- ]?выбор|auto[- ]?select"; "i")|not)]
+      | select(all(explode[]; .>=32 and (. < 127 or . > 159)))
+      | select(automatic|not)]
   | group_by(.) | map(select(length==1) | .[0]) as $names
   | ($old | map({key:.name,value:.port}) | from_entries) as $known
   | ($old | map(.port)) as $used
@@ -1184,11 +1194,16 @@ apply_rules() {
       NF==1 {printf "%s%s", (n++ ? ", " : ""), $1}' "$1") || { echo "Ошибка в $LIST"; return 1; }
     if grep -q ' ' "$1"; then
       catalog
-      routes=$(jq -Rrn --argjson catalog "$countries" --arg re "$MAC_RE" '
+      routes=$(jq -Rrn --argjson catalog "$countries" '
+        def valid_mac:
+          .[1:2] as $second |
+          (split(":") | length==6 and all(.[]; length==2 and
+            ((explode - ("0123456789abcdef"|explode)) | length)==0))
+          and ("02468ace" | contains($second));
         ($catalog | map({key:(.name|@base64),value:.port}) | from_entries) as $ports |
         inputs | split(" ") | select(length==2) | .[0] as $mac | $ports[.[1]] as $port |
         select($port!=null) |
-        if ($mac|test($re)) and ($port|type)=="number" and $port>=18080 and $port<32768 then
+        if ($mac|valid_mac) and ($port|type)=="number" and $port>=18080 and $port<32768 then
           "    ether saddr \($mac) meta l4proto { tcp, udp } counter tproxy ip to 127.0.0.1:\($port) meta mark set 0x434e0001 return",
           "    ether saddr \($mac) meta l4proto { tcp, udp } counter drop"
         else error("invalid MAC or listener") end' "$1") || return 1
@@ -1798,6 +1813,18 @@ if sh "$TMP/install.sh" "$SUB_URL" > "$TMP/install.log" 2>&1; then
   fi
 else
   log "Установщик завершился с ошибкой (код $?), подробности в $TMP/install.log"
+  # В интерфейсе показываем этап сбоя, не копируем ссылки и ключи из журнала.
+  if grep -q 'without ONIGURUMA' "$TMP/install.log"; then
+    log "Ошибка обработки подписки. Код обновления требует поддержки регулярных выражений в jq."
+  elif grep -q 'Ошибка списка стран' "$TMP/install.log"; then
+    log "Не удалось сформировать список стран из подписки."
+  elif grep -q 'Mihomo не принял конфигурацию' "$TMP/install.log"; then
+    log "Новая конфигурация не прошла проверку Mihomo. Подробности в /tmp/xray-sub/routes-test.log"
+  elif grep -q 'не отдала Xray JSON' "$TMP/install.log"; then
+    log "Сервер подписки не вернул Xray JSON."
+  elif grep -q 'Xray не принял конфиг' "$TMP/install.log"; then
+    log "Проверка Xray завершилась ошибкой. Подробности в /tmp/xray-sub/test.log"
+  fi
 fi
 
 if [ "$ok" = 1 ]; then
@@ -1858,7 +1885,7 @@ grep -q 'connecta-ks' /etc/crontabs/root || \
 # ---------- 8. Первый запуск ----------
 say "Загружаю подписку..."
 set +e
-/usr/bin/xray-sub-update.sh || die "Подписка не загрузилась. Проверьте ссылку и запустите /usr/bin/xray-sub-update.sh ещё раз."
+/usr/bin/xray-sub-update.sh || die "Не удалось применить подписку и настройки. Причина указана выше."
 echo "$VERSION" > "$DIR/version"
 /usr/bin/connecta-ks.sh apply || say "Проверьте правила устройств и защиту: /usr/bin/connecta-ks.sh apply"
 if [ -f "$DIR/plan-off" ]; then
