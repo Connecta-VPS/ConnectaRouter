@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026122501
+VERSION=2026122603
 
 # Тариф «Роутеры»: 0 — проверка выключена (работает любая подписка), 1 — включена.
 # Включайте (и повышайте VERSION), когда тариф, бот и объявление для клиентов готовы.
@@ -38,17 +38,20 @@ put() { cat > "$1.new" && chmod +x "$1.new" && mv "$1.new" "$1"; }
 
 # ---------- Удаление ----------
 if [ "$SUB_URL" = "uninstall" ]; then
+  /usr/bin/connecta-ks.sh flush >/dev/null 2>&1 || true
   # Аварийный выключатель интернета снимаем первым, чтобы устройства не остались без сети
   nft delete table inet connecta_ks 2>/dev/null || true
+  nft delete table inet connecta_guard 2>/dev/null || true
   nft delete table inet connecta_devices 2>/dev/null || true
   nft delete table inet connecta_routes 2>/dev/null || true
   nft delete table netdev connecta_stats 2>/dev/null || true
   nft delete table inet connecta_stats 2>/dev/null || true
-  rm -f /tmp/connecta-stats.info
+  rm -f /tmp/connecta-stats.info /tmp/connecta-traffic/state /tmp/connecta-traffic/saved /tmp/connecta-traffic/error
   /etc/init.d/connecta-dns stop 2>/dev/null || true
   rm -f /etc/init.d/connecta-dns
   /etc/init.d/connecta-ks disable 2>/dev/null || true
   /etc/init.d/xray-sub stop 2>/dev/null || true
+  rm -f /var/run/connecta-xray.json
   /etc/init.d/xray-sub disable 2>/dev/null || true
   rm -f /etc/init.d/xray-sub /etc/init.d/connecta-ks /usr/bin/xray-sub-update.sh /usr/bin/connecta /usr/bin/connecta-autoupdate.sh /usr/bin/connecta-ks.sh
   rm -rf /www/luci-static/resources/view/connecta /tmp/connecta-luci
@@ -193,9 +196,12 @@ dns:
   direct-nameserver:
     - https://77.88.8.8/dns-query
     - https://8.8.8.8/dns-query
+  # Явная группа не даёт DoH переключиться на провайдера при отказе узлов.
   nameserver:
-    - https://8.8.8.8/dns-query
-    - https://8.8.4.4/dns-query
+    - 'https://8.8.8.8/dns-query#🛡️ VPN'
+    - 'https://8.8.4.4/dns-query#🛡️ VPN'
+  nameserver-policy:
+#DNS_POLICY#
 
 profile:
   store-selected: true
@@ -242,7 +248,7 @@ proxy-groups:
     exclude-filter: '(?i)Россия|БС'
     url: 'https://www.gstatic.com/generate_204'
     interval: 120
-    timeout: 5000
+    timeout: 10000
 
   # Постоянно замеряет задержку и держит самую быструю страну (кроме России)
   - name: ⚡ Самый быстрый
@@ -252,6 +258,7 @@ proxy-groups:
     exclude-filter: '(?i)Россия|БС'
     url: 'https://www.gstatic.com/generate_204'
     interval: 300
+    timeout: 10000
     tolerance: 50
 
   - name: 📺 Youtube
@@ -273,6 +280,7 @@ proxy-groups:
 # Здесь: локальная сеть, Steam и игры напрямую, отдельные группы для YouTube и Telegram.
 # Свои группы и правила: /etc/connecta/groups.yaml и /etc/connecta/rules.yaml
 rule-providers:
+  direct-video: {behavior: classical, type: inline, payload: ['DOMAIN-KEYWORD,okko']}
   private-domains: {behavior: domain, type: http, format: mrs, interval: 2592000, path: ./ruleset/geosite-private.mrs, url: 'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/mihomo/private.mrs'}
   private-ips: {behavior: ipcidr, type: http, format: mrs, interval: 2592000, path: ./ruleset/geoip-private.mrs, url: 'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip/release/mihomo/private.mrs'}
   youtube: {behavior: domain, type: http, format: mrs, interval: 86400, path: ./ruleset/youtube.mrs, url: 'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/mihomo/youtube.mrs'}
@@ -311,7 +319,7 @@ rules:
   - DOMAIN-SUFFIX,nowdrm.co,DIRECT
   # Окко (okko.tv, Окко Спорт и др.) — напрямую
   - DOMAIN-SUFFIX,okko.tv,DIRECT
-  - DOMAIN-KEYWORD,okko,DIRECT
+  - RULE-SET,direct-video,DIRECT
   # Защита российских сайтов от ботов (S7 и др.) — должна видеть тот же российский IP, что и сам сайт
   - DOMAIN-SUFFIX,servicepipe.tech,DIRECT
   # Приложения российских сервисов на не-.ru доменах (проверяют, не из-за границы ли вы)
@@ -382,6 +390,130 @@ rules:
   - MATCH,🛡️ VPN
 EOT
 
+# Физический выход выбирается при запуске службы, а не один раз при установке.
+# В netifd нужен l3_device (например pppoe-wan), не нижний Ethernet.
+put "$DIR/wan.sh" <<'EOWAN'
+#!/bin/sh
+wan_network() {
+  if [ -s /etc/connecta/wan ]; then head -1 /etc/connecta/wan; else echo wan; fi
+}
+wan_device() {
+  ubus call "network.interface.$1" status 2>/dev/null | jq -er '
+    select(.up == true) | .l3_device | strings | select(length > 0 and length <= 15)
+    | select(. != "lo" and . != "br-lan" and . != "clash-tun")
+    | select(all(explode[]; (.>=48 and .<=57) or (.>=65 and .<=90)
+        or (.>=97 and .<=122) or .==45 or .==46 or .==95))' 2>/dev/null
+}
+
+# Не привязываем локальные SOCKS, freedom, DNS и внутренние звенья цепочек.
+# В split HTTP отдельный downloadSettings может открывать второй сокет.
+wan_config() {
+  jq --arg dev "$1" '
+    def bindstream:
+      if (.sockopt.dialerProxy // "") != "" then .
+      else .sockopt = ((.sockopt // {}) + {mark:2,interface:$dev}) end;
+    .outbounds |= map(
+      if .protocol == "freedom" or .protocol == "blackhole" or .protocol == "dns"
+        or .protocol == "loopback" or (.proxySettings.tag // "") != ""
+        or ((.settings.vnext[0].address // .settings.servers[0].address // .settings.address // "")
+            | . == "localhost" or . == "::1" or startswith("127.") or startswith("/"))
+      then . else
+        (.settings.vnext[0].address // .settings.servers[0].address // .settings.address // "") as $host
+        | .streamSettings |= bindstream
+        # Доменные имена узлов разрешает DNS Xray через локальный Mihomo.
+        # Не передаём их системному dnsmasq с возможными сторонними DNS.
+        | if $host!="" and ($host|contains(":")|not) and
+             ($host|explode|any(.!=46 and (. < 48 or . > 57))) and
+             ((.streamSettings.sockopt.dialerProxy // "")=="") and
+             ((.streamSettings.sockopt.domainStrategy // "AsIs")=="AsIs")
+          then .streamSettings.sockopt.domainStrategy="ForceIPv4" else . end
+        | if .streamSettings.xhttpSettings.downloadSettings then
+            .streamSettings.xhttpSettings.downloadSettings |= bindstream else . end
+        | if .streamSettings.xhttpSettings.extra.downloadSettings then
+            .streamSettings.xhttpSettings.extra.downloadSettings |= bindstream else . end
+      end)' "$2"
+}
+EOWAN
+
+# Однократная проверка пользовательских профилей по локальным SOCKS.
+put "$DIR/startcheck.sh" <<'EOSTART'
+#!/bin/sh
+umask 077
+export LC_ALL=C
+w=$(mktemp -d /tmp/connecta-start.XXXXXX) || exit 1
+trap 'rm -f "$w/ports" "$w"/round.* "$w"/failed.* "$w"/part.*; rmdir "$w" 2>/dev/null' EXIT
+trap 'exit 1' HUP TERM INT
+# Порт берём из уже применённого списка Mihomo. Пропущенные при сборке
+# профили не сдвигают нумерацию. В отчёт не попадают имена и адреса.
+awk -F 'port: ' '
+function normal(s){ return !(index(s,"БС") || index(s,"бс") || index(s,"Бс")) }
+function emit(p){ if (p>=10808 && p<65536 && !seen[p]++) print p }
+# Поддержка сохранённого YAML предыдущей версии.
+/^  - \{name: .*type: socks5, server: 127\.0\.0\.1, port: [0-9]+, udp: true\}$/ {
+  if (normal($0)) emit($NF+0)
+  next
+}
+/^proxies:$/ {inside=1; next}
+/^[^ ]/ {inside=0; stage=0}
+inside && /^  - name: / {stage=normal($0) ? 1 : 0; next}
+stage==1 && /^    type: socks5$/ {stage=2; next}
+stage==2 && /^    server: 127\.0\.0\.1$/ {stage=3; next}
+stage==3 && /^    port: [0-9]+$/ {p=$NF+0; stage=4; next}
+stage==4 && /^    udp: true$/ {emit(p)}
+{stage=0}' /opt/clash/config.yaml > "$w/ports" || exit 1
+total=$(wc -l < "$w/ports")
+[ "$total" -gt 0 ] || { echo "Нет обычных профилей для проверки."; exit 2; }
+clock() { cut -d. -f1 /proc/uptime; }
+# procd может уже видеть процесс, пока Xray читает geo-базы и открывает порты.
+# Проверяем все локальные TCP-входы до первого запроса, не меняя маршруты.
+begin=$(clock)
+ready() {
+  awk 'NR==FNR {wanted[sprintf("0100007F:%04X",$1)]=1; next}
+       $4=="0A" && ($2 in wanted) {delete wanted[$2]}
+       END {for (p in wanted) exit 1}' "$w/ports" /proc/net/tcp
+}
+while ! ready; do
+  if [ $(( $(clock) - begin )) -ge 20 ]; then
+    echo "READY timeout elapsed=$(( $(clock) - begin ))s"
+    exit 3
+  fi
+  sleep 1
+done
+start=$(clock)
+echo "READY sockets elapsed=$((start - begin))s"
+worker() {
+  while read -r port; do
+    if [ $(( $(clock) - start )) -ge 20 ]; then
+      status=SKIP
+    else
+      status=$(curl -q -s --noproxy '' --max-time 5 -o /dev/null -w '%{http_code}' \
+        -x "socks5h://127.0.0.1:$port" https://www.gstatic.com/generate_204 </dev/null) || status=E$?
+    fi
+    echo "$port $status"
+  done < "$1"
+}
+run_round() {
+  round=$1; input=$2; jobs=""
+  for i in 0 1 2 3; do
+    awk -v n="$i" '(NR-1)%4==n' "$input" > "$w/part.$i"
+    worker "$w/part.$i" > "$w/round.$round.$i" &
+    jobs="$jobs $!"
+  done
+  for job in $jobs; do wait "$job" || return 1; done
+  awk -v r="$round" '{print "PROFILE", r, $1, $2}' "$w"/round."$round".*
+  awk '$2!="204"{print $1}' "$w"/round."$round".* > "$w/failed.$round"
+  passed=$(awk '$2=="204"{n++} END{print n+0}' "$w"/round.*)
+  echo "START $round $passed/$total elapsed=$(( $(clock) - start ))s"
+}
+run_round first "$w/ports" || exit 1
+if [ -s "$w/failed.first" ] && [ $(( $(clock) - start )) -lt 19 ]; then
+  sleep 1
+  run_round retry "$w/failed.first" || exit 1
+fi
+echo "Обычные профили при запуске: HTTP 204 — $passed из $total. Ускорение БС проверяется отдельно."
+[ "$passed" -eq "$total" ]
+EOSTART
+
 # ---------- 5. Скрипт обновления подписки ----------
 put /usr/bin/xray-sub-update.sh <<'EOS'
 #!/bin/sh
@@ -404,11 +536,12 @@ ps_set() { touch "$PLAN_STATE"; sed -i "/^$1=/d" "$PLAN_STATE"; echo "$1=$2" >> 
 ps_del() { sed -i "/^$1=/d" "$PLAN_STATE" 2>/dev/null; return 0; }
 plan_off() {  # $1 — причина
   if [ ! -f "$PLAN_OFF" ]; then
+    /usr/bin/connecta-ks.sh apply || { log "Не удалось загрузить защиту LAN перед остановкой VPN"; exit 1; }
     echo "$1" > "$PLAN_OFF"
     /etc/init.d/xray-sub stop 2>/dev/null; /etc/init.d/xray-sub disable 2>/dev/null
     /etc/init.d/clash stop 2>/dev/null; /etc/init.d/clash disable 2>/dev/null
     [ -x /usr/bin/connecta-ks.sh ] && /usr/bin/connecta-ks.sh apply
-    log "VPN выключен: $1. Интернет работает напрямую. Тариф «Роутеры»: $PLAN_URL"
+    log "VPN выключен: $1. Защита и исключения по MAC сохраняются. Тариф «Роутеры»: $PLAN_URL"
   fi
 }
 plan_on() {
@@ -515,46 +648,171 @@ SKIPPED=$(jq -r "$INSECURE_DEF"' (if type == "array" then . else [.] end)
 build_xray() {
 jq --argjson port "$BASE_PORT" --argjson mark "$MARK" --argjson nohy "$1" "$INSECURE_DEF"'
   def pfx($p): if . == null then null else $p + . end;
+  def vpn: .protocol!="freedom" and .protocol!="blackhole" and .protocol!="dns" and .protocol!="loopback";
+  # Исключение DIRECT обязано задавать назначение. Общий выход и возврат
+  # балансировщика никогда не выбирают freedom, даже под другим именем.
+  def scoped:
+    ([.domain[]?,.domains[]?,.ip[]?] | length>0 and
+      all(.[]; type=="string" and length>0 and .!="0.0.0.0/0" and .!="::/0"
+        and .!="regexp:.*" and .!="regexp:^.*$"));
+  def block: "connecta-block";
   (if type == "array" then . else [.] end)
+  | . as $source
   | (.[0].routing.domainStrategy // "AsIs") as $ds
   | [ to_entries[] | .key as $i | .value as $c | "c\($i)-" as $p
     | [ ($c.outbounds // [])[] | select(insecure | not) | select($nohy == 0 or (hy | not)) ] as $ob
-    | ($ob | map(.tag)) as $ok
-    | {
+    | ($ob | map(select(vpn) | .tag | strings | select(length>0))) as $nodes
+    # Для единственного подходящего узла без заданного резерва не требуется
+    # статистика. Оставляем ровно тот VPN-выход, который выбрал бы селектор.
+    # У одиночного узла резерв иногда ссылается на него же или на отсутствующий тег.
+    # Отдельный резерв, явный запрет и правила DIRECT сохраняем.
+    | ([$c.routing.balancers[]?
+         | select((.strategy.type // "" | ascii_downcase) as $kind |
+             $kind=="leastping" or $kind=="leastload")
+         | . as $bal
+         | [$ob[] | select(vpn and (.tag|type)=="string" and .tag!="")
+             | .tag as $t | select(any($bal.selector[]?; . as $sel | $t|startswith($sel)))] as $hits
+         | select(($hits|length)==1)
+         | $hits[0] as $node
+         | ($bal.fallbackTag // "") as $f
+         | select($f=="" or (($nodes|length)==1 and ($f==$node.tag or
+             ($f!=block and all($c.outbounds[]?; .tag!=$f) and all($c.routing.balancers[]?; .tag!=$f)))))
+         | select((["vless","vmess","shadowsocks","trojan","hysteria","hysteria2"]|index($node.protocol))!=null)
+         | select(($node.proxySettings.tag // "")=="" and ($node.streamSettings.sockopt.dialerProxy // "")=="")
+         | {key:($p+.tag),value:($p+$node.tag)}] | from_entries) as $single
+    | ($ob | map(select(.protocol=="freedom") | .tag)) as $direct
+    | ($ob | map(select(.protocol!="dns") | .tag)) as $ok
+    | def target: if .==null then null elif . as $t | $direct|index([$t]) then "direct-"+$p+. else $p+. end;
+      def allowed: . as $t | $nodes | index([$t])!=null;
+      def chain: if .==null or .=="" then . elif allowed then $p+. else block end;
+      {
+      single:$single,
       inbound: {tag: "in-\($i)", listen: "127.0.0.1", port: ($port + $i), protocol: "socks",
         settings: {auth: "noauth", udp: true},
         sniffing: {enabled: true, destOverride: ["http", "tls", "quic"], routeOnly: true}},
       outbounds: [ $ob[]
-        | .tag |= pfx($p)
-        | if .proxySettings.tag then .proxySettings.tag |= pfx($p) else . end
+        | select(.protocol!="dns")
+        | .tag |= target
+        | if .proxySettings.tag then .proxySettings.tag |= chain else . end
         | .streamSettings = ((.streamSettings // {}) | .sockopt = ((.sockopt // {}) + {mark: $mark}))
-        | if .streamSettings.sockopt.dialerProxy then .streamSettings.sockopt.dialerProxy |= pfx($p) else . end ],
+        | if .streamSettings.sockopt.dialerProxy then .streamSettings.sockopt.dialerProxy |= chain else . end
+        | if .streamSettings.xhttpSettings.downloadSettings.sockopt.dialerProxy then
+            .streamSettings.xhttpSettings.downloadSettings.sockopt.dialerProxy |= chain else . end
+        | if .streamSettings.xhttpSettings.extra.downloadSettings.sockopt.dialerProxy then
+            .streamSettings.xhttpSettings.extra.downloadSettings.sockopt.dialerProxy |= chain else . end ],
       balancers: [ ($c.routing.balancers // [])[]
-        | if .fallbackTag and (.fallbackTag as $f | $ok | index([$f]) | not) then del(.fallbackTag) else . end
-        | .tag |= pfx($p) | .selector |= map($p + .)
-        | if .fallbackTag then .fallbackTag |= pfx($p) else . end ],
+        | .tag |= pfx($p)
+        | .selector |= map($p + .)
+        | (.fallbackTag // "") as $f
+        | .fallbackTag = (if $f!="" and any($ob[]; .tag==$f and
+              (vpn or (.protocol=="loopback" and (.settings.inboundTag // "")!="")))
+            then $p+$f else block end) ],
       rules: ([ ($c.routing.rules // [])[] | select(.inboundTag == null)
+        | select($nodes|length>0)
         | select(.outboundTag == null or (.outboundTag as $t | $ok | index([$t])))
         | .inboundTag = ["in-\($i)"]
-        | if .outboundTag then .outboundTag |= pfx($p) else . end
+        | if .outboundTag then
+            .outboundTag as $t | if ($direct|index([$t]))!=null and (scoped|not)
+              then .outboundTag=block else .outboundTag |= target end
+          else . end
         | if .balancerTag then .balancerTag |= pfx($p) else . end ]
         + [ {type: "field", inboundTag: ["in-\($i)"],
-             outboundTag: ($ob[0].tag | if . == null then "direct" else $p + . end)} ]),
+             outboundTag: (if ($nodes|length)==0 then block else $p+$nodes[0] end)} ]),
       obs: (($c.observatory.subjectSelector // []) | map($p + .)),
-      bobs: (($c.burstObservatory.subjectSelector // []) | map($p + .)),
+      bobs: (if ($nodes|length)==1 and ($single|length)>0
+                and all($c.routing.balancers[]?; .tag as $b | $single[$p+$b]!=null)
+              then [] else (($c.burstObservatory.subjectSelector // []) | map($p + .)) end),
       obsCfg: $c.observatory,
       bobsCfg: $c.burstObservatory
     } ] as $all
   | {
       log: {loglevel: "warning"},
       inbounds: [$all[].inbound],
-      outbounds: ([$all[].outbounds[]] + [{tag: "direct", protocol: "freedom", streamSettings: {sockopt: {mark: $mark}}}]),
+      # Неизвестный тег не должен отправить запрос на первый выход другой страны.
+      outbounds: ([{tag:block,protocol:"blackhole"}] + [$all[].outbounds[]]),
+      dns: {servers:["tcp+local://127.0.0.1:7874"],disableFallback:true,queryStrategy:"UseIPv4"},
       routing: {domainStrategy: $ds, balancers: [$all[].balancers[]], rules: [$all[].rules[]]}
     }
   | if ([$all[].obs[]] | length) > 0
-      then .observatory = ([$all[].obsCfg | select(. != null)][0] + {subjectSelector: [$all[].obs[]]}) else . end
+      then .observatory = ([$all[].obsCfg | select(. != null)][0] + {subjectSelector: [$all[].obs[]]})
+      # Последовательный Xray ждёт probeInterval ПОСЛЕ КАЖДОГО хоста.
+      # Для небольших объединённых подписок проверяем их за один цикл.
+      | if ([$all[] | select(.obs|length>0)] | length) > 1
+           and ([.outbounds[] | select(.protocol!="freedom" and .protocol!="blackhole" and .protocol!="dns" and .protocol!="loopback")] | length) <= 32
+        then .observatory.enableConcurrency = true else . end
+      else . end
   | if ([$all[].bobs[]] | length) > 0
       then .burstObservatory = ([$all[].bobsCfg | select(. != null)][0] + {subjectSelector: [$all[].bobs[]]}) else . end
+  # Проверка профиля и внутренний DoH всегда используют VPN-маршрут.
+  # Клиентское исключение www.gstatic.com продолжает работать в Mihomo.
+  | .routing.rules = ([
+      $all[] as $profile | $profile.inbound.tag as $in
+      | ([$profile.rules[] | select((.balancerTag or .outboundTag)
+          and ((.outboundTag // "") | startswith("direct-") | not)
+          and ((keys - ["balancerTag","outboundTag","network","type","inboundTag","ruleTag"]) | length==0)
+          and ((.network // "tcp,udp") | contains("tcp")))][0]) as $route
+      | select($route!=null)
+      | ($route | {type:"field",inboundTag:[$in],port:"443",network:"tcp"}
+         + (if .balancerTag then {balancerTag} else {outboundTag} end))
+      | (.+{ip:["8.8.8.8","8.8.4.4"]}), (.+{domain:["full:www.gstatic.com"]})
+    ] + .routing.rules)
+  # BEGIN CONNECTA LOOPBACK
+  # Восстанавливаем только правила возврата loopback, не входы клиентских приложений.
+  # У каждого профиля свой inboundTag, даже когда у всех исходных тег одинаковый.
+  | . as $cfg
+  | [ $source | to_entries[] | .value as $c | "c\(.key)-" as $p
+      | [($c.outbounds // [])[] | select(.protocol=="loopback")
+         | select((.settings.inboundTag|type)=="string" and .settings.inboundTag!="")
+         | . as $loop | select(any($cfg.outbounds[];
+             .protocol=="loopback" and .tag==($p+$loop.tag) and
+             .settings.inboundTag==$loop.settings.inboundTag))
+         | {tag:($p+.tag), back:.settings.inboundTag}] as $loops
+      | select($loops|length>0)
+      | ($loops | map(.back) | unique) as $back
+      | [ ($c.routing.rules // [])[] | select(.inboundTag!=null)
+          | .inboundTag = ([.inboundTag] | flatten | map(
+              . as $in | select($back | index($in)!=null) | $p+.))
+          | select(.inboundTag|length>0)
+          | if .balancerTag then
+              .balancerTag |= ($p+.) | .balancerTag as $target
+              | select(any($cfg.routing.balancers[]; .tag==$target and
+                  (.fallbackTag as $f | all($loops[]; .tag!=$f))))
+            elif .outboundTag then
+              .outboundTag |= ($p+.) | .outboundTag as $target
+              | select(any($cfg.outbounds[]; .tag==$target and .protocol!="loopback"))
+            else empty end
+        ] as $returns
+      | {prefix:$p, loops:$loops, rules:$returns}
+    ] as $links
+  | if ($links|length)>0 then
+      ([$links[] as $l | $l.loops[] | {key:.tag,value:($l.prefix+.back)}] | from_entries) as $lookup
+      | .outbounds |= map(if .protocol=="loopback" and $lookup[.tag] then
+          .settings.inboundTag=$lookup[.tag] else . end)
+      | .routing.rules += [$links[].rules[]]
+      | .routing.rules += [{type:"field",inboundTag:($lookup|[.[]]|unique),outboundTag:block}]
+    else . end
+  # END CONNECTA LOOPBACK
+  # Правила возврата уже восстановлены. Защитные правила сохраняют свой порядок.
+  | ([$all[].single] | add // {}) as $single
+  | .routing.rules |= map(
+      if .balancerTag and $single[.balancerTag] and (.outboundTag==null)
+      then .outboundTag=$single[.balancerTag] | del(.balancerTag) else . end)
+  | .routing.balancers |= map(select($single[.tag]==null))
+  | if .burstObservatory and (.burstObservatory.subjectSelector|length)==0 then del(.burstObservatory) else . end
+  # Не даём префиксам селектора захватить внутренний loopback.
+  | ( [.outbounds[] | select(.protocol=="loopback") | .tag] ) as $loopTags
+  | def isolate: if . as $tag | $loopTags|index([$tag]) then "loop-"+. else . end;
+  .outbounds |= map(.tag |= isolate)
+  | .routing.balancers |= map(.fallbackTag |= isolate)
+  | .routing.rules |= map(if .outboundTag then .outboundTag |= isolate else . end)
+  # random/roundRobin с fallbackTag требуют Observatory даже без проверок.
+  # При отсутствии наблюдателя оставляем обычный выбор узлов. Первый выход
+  # уже blackhole, а прямые выходы исключены из всех префиксов селекторов.
+  | if .observatory or .burstObservatory then . else
+      .routing.balancers |= map(
+        if ((.strategy.type // "random")|ascii_downcase|.=="random" or .=="roundrobin")
+        then del(.fallbackTag) else . end)
+    end
 ' "$TMP_DIR/raw" > "$TMP_DIR/config.json" || { log "Ошибка: не удалось разобрать JSON"; exit 1; }
 }
 
@@ -617,10 +875,16 @@ if ! xray run -test -c "$TMP_DIR/config.json" >"$TMP_DIR/test.log" 2>&1; then
 fi
 
 # Конфиг SSClash: шаблон + по одному прокси на каждый балансер
-jq -r --argjson port "$BASE_PORT" '(if type == "array" then . else [.] end)
-  | to_entries[]
-  | "  - {name: \((.value.remarks // "Сервер \(.key)") | tojson), type: socks5, server: 127.0.0.1, port: \($port + .key), udp: true}"' \
-  "$TMP_DIR/raw" > "$TMP_DIR/proxies.yaml"
+jq -r --argjson port "$BASE_PORT" --slurpfile xray "$TMP_DIR/config.json" '
+  ([$xray[0].outbounds[] | select(.protocol!="blackhole" and .protocol!="loopback"
+     and .protocol!="dns" and .protocol!="freedom") | .tag | split("-")[0]] | unique) as $usable
+  | (if type == "array" then . else [.] end)
+  | to_entries[] | .key as $idx | select($usable | index("c\($idx)"))
+  # clash-rules ищет server: построчно. Держим IP отдельно от остальных полей.
+  | ((.value.remarks // "Сервер \(.key)") | tojson | split("server:") | join("server\\u003a")) as $name
+  | "  - name: \($name)\n    type: socks5\n    server: 127.0.0.1\n    port: \($port + .key)\n    udp: true"' \
+  "$TMP_DIR/raw" > "$TMP_DIR/proxies.yaml" || exit 1
+[ -s "$TMP_DIR/proxies.yaml" ] || { log "Нет пригодных VPN-выходов. Оставляю прежнюю конфигурацию."; exit 1; }
 
 # Именованные профили основной подписки. Отдельный вход Mihomo на страну
 # позволяет выбирать её по MAC до проксирования, без закрепления IP в DHCP.
@@ -636,7 +900,7 @@ jq -c --argjson old "${old:-[]}" --slurpfile xray "$TMP_DIR/config.json" '
   # Не предлагать как VPN профили, в которых после фильтрации остались
   # только локальные выходы, например из-за неподдерживаемого протокола.
   ([$xray[0].outbounds[] |
-    select(.protocol!="freedom" and .protocol!="blackhole" and .protocol!="dns") |
+    select(.protocol!="freedom" and .protocol!="blackhole" and .protocol!="dns" and .protocol!="loopback") |
     .tag | strings | split("-")[0]] | unique) as $usable |
   (if type=="array" then . else [.] end)
   | [to_entries[] | .key as $idx | select($usable | index("c\($idx)"))
@@ -675,8 +939,53 @@ if [ -f /etc/connecta/direct.list ]; then
         esac
       done > "$TMP_DIR/direct.yaml"
 fi
+# Генерируем DNS-политику из итоговых правил, включая direct.list и режим за границей.
+# Только точные адреса узлов/подписки разрешаем до запуска туннеля. Для сайтов
+# без исключения нет DNS через WAN даже при пустом ответе группы.
+dns_policy() {
+  jq -r '.outbounds[] | select(.protocol!="blackhole" and .protocol!="freedom" and .protocol!="loopback")
+    | (.settings.vnext[]?.address,.settings.servers[]?.address,
+    .settings.address,.streamSettings.xhttpSettings.downloadSettings.address,
+    .streamSettings.xhttpSettings.extra.downloadSettings.address) | strings' "$TMP_DIR/config.json" > "$TMP_DIR/bootstrap" || return 1
+  printf '%s\n' "$SUB_URL" "$SUB2" | sed -n 's|^https*://\([^/:@]*\).*|\1|p' >> "$TMP_DIR/bootstrap"
+  # Xray может содержать дополнительные прямые правила для конкретных имён.
+  jq -r '. as $cfg | .routing.rules[] | select((.outboundTag // "")|startswith("direct-c"))
+    | (.domain[]?,.domains[]?) | strings |
+    if startswith("full:") then .[5:] elif startswith("domain:") then "+."+.[7:] else empty end' \
+    "$TMP_DIR/config.json" >> "$TMP_DIR/bootstrap" || return 1
+  # Только объявленная локальная зона dnsmasq, без внешнего upstream.
+  local_zone=$(uci -q get 'dhcp.@dnsmasq[0].local' 2>/dev/null | sed -n 's|^/\([a-zA-Z0-9._-]*\)/$|\1|p')
+  awk -v zone="$local_zone" -v file="$TMP_DIR/bootstrap" -v q="'" '
+    function policy(k,v) {
+      k=tolower(k)
+      if (k=="" || seen[k]++) return
+      print "    " q k q ": " v
+    }
+    function valid(k) {return k ~ /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/ && k !~ /^[0-9.]+$/}
+    BEGIN {
+      direct="[https://77.88.8.8/dns-query, https://8.8.8.8/dns-query]"
+      vpn="[" q "https://8.8.8.8/dns-query#🛡️ VPN" q ", " q "https://8.8.4.4/dns-query#🛡️ VPN" q "]"
+      if (valid(zone)) policy("+." zone,"[127.0.0.1:53]")
+      while ((getline h < file)>0) {
+        n=h; sub(/^\+\./,"",n); if (valid(n)) policy(h,direct)
+      }
+      close(file)
+    }
+    /^  [a-zA-Z0-9_-]+: .*behavior: (domain|classical)/ {k=$1; sub(/:$/,"",k); sets[k]=1}
+    /^rules:$/ {rules=1; next}
+    rules && /^  - / {
+      line=substr($0,5); sub(/[[:space:]]+#.*/,"",line); split(line,f,",")
+      k=f[2]; dest=f[3]=="DIRECT"?direct:vpn
+      if (f[1]=="RULE-SET" && sets[k]) policy("rule-set:" k,dest)
+      if (f[1]=="DOMAIN-SUFFIX" && valid(k)) policy("+." k,dest)
+      if (f[1]=="DOMAIN" && valid(k)) policy(k,dest)
+    }' "$TMP_DIR/clash.raw" > "$TMP_DIR/policy" || return 1
+  awk -v file="$TMP_DIR/policy" '/^#DNS_POLICY#$/ {while ((getline line < file)>0) print line; next} {print}' \
+    "$TMP_DIR/clash.raw" > "$TMP_DIR/clash.yaml"
+}
 # Свои группы и правила (не перезаписываются): /etc/connecta/groups.yaml, /etc/connecta/rules.yaml
 build_clash() {  # $1 = 1 — со своими группами, правилами и второй подпиской, 0 — без них
+  SUB2=""
   : > "$TMP_DIR/cgroups.yaml"; : > "$TMP_DIR/crules.yaml"; : > "$TMP_DIR/providers.yaml"
   if [ "$1" = 1 ]; then
     [ -f /etc/connecta/groups.yaml ] && cp /etc/connecta/groups.yaml "$TMP_DIR/cgroups.yaml"
@@ -684,6 +993,10 @@ build_clash() {  # $1 = 1 — со своими группами, правила
     # Вторая подписка (другой провайдер): Mihomo сам загружает её серверы и добавляет в общие группы
     if [ -s /etc/connecta/sub2 ]; then
       SUB2=$(head -1 /etc/connecta/sub2)
+      . "$DIR/wan.sh"
+      SUB2_DEV=$(wan_device "$(wan_network)") || {
+        log "Нет устройства WAN для второй подписки, сохраняю предыдущую конфигурацию"; exit 1
+      }
       cat > "$TMP_DIR/providers.yaml" <<EOP
 proxy-providers:
   sub2:
@@ -698,10 +1011,12 @@ proxy-providers:
       enable: true
       url: 'https://www.gstatic.com/generate_204'
       interval: 300
+      timeout: 10000
     override:
       additional-prefix: '② '
-
+      routing-mark: 2
 EOP
+      printf "      interface-name: '%s'\n" "$SUB2_DEV" >> "$TMP_DIR/providers.yaml"
     fi
   fi
   # Свои настройки роутера (не перезаписываются): пароль панели, режим «за границей», выбор панели
@@ -726,7 +1041,8 @@ EOP
     /^rules:$/ { while ((getline l < g) > 0) print l; while ((getline l < cr) > 0) print l }
     # Режим «за границей»: после локальных адресов всё идёт через VPN, российские списки не применяются
     ab == 1 && /^  - RULE-SET,private-domains,DIRECT$/ { part(dir "/routes.yaml"); print "  - MATCH,🛡️ VPN"; skip = 1 }' \
-    "$DIR/clash-template.yaml" > "$TMP_DIR/clash.yaml"
+    "$DIR/clash-template.yaml" > "$TMP_DIR/clash.raw" || exit 1
+  dns_policy || { log "Не удалось собрать DNS-политику"; exit 1; }
 }
 build_clash 1
 if [ -s "$TMP_DIR/cgroups.yaml" ] || [ -s "$TMP_DIR/crules.yaml" ] || [ -s "$TMP_DIR/providers.yaml" ]; then
@@ -741,23 +1057,42 @@ if ! /opt/clash/bin/clash -d /opt/clash -f "$TMP_DIR/clash.yaml" -t >"$TMP_DIR/r
   exit 1
 fi
 
+# Включаем защиту до перезапуска, после проверки обеих конфигураций.
+# На старой версии нет отдельного признака явного отключения.
+if [ "$CONNECTA_INSTALL" = 1 ]; then
+  . "$DIR/wan.sh"
+  wan_device "$(wan_network)" >/dev/null || {
+    log "Не найден активный WAN. Укажите сеть провайдера командой connecta wan <сеть>."; exit 1
+  }
+  [ -f /etc/connecta/killswitch-off ] || touch /etc/connecta/killswitch || exit 1
+  /usr/bin/connecta-ks.sh apply || { log "Не удалось включить защиту LAN"; exit 1; }
+fi
+
+# Сначала запускаем DNS Mihomo с актуальными именами серверов. Xray делает
+# первичную проверку сразу при запуске. Не перезапускаем его дважды.
+restart_xray=0
+restart_clash=0
 if ! cmp -s "$TMP_DIR/config.json" "$DIR/config.json"; then
-  cp "$TMP_DIR/config.json" "$DIR/config.json"
-  /etc/init.d/xray-sub enable
-  /etc/init.d/xray-sub restart 2>/dev/null
-  log "Xray: подписка обновлена"
+  cp "$TMP_DIR/config.json" "$DIR/config.json.new" && mv "$DIR/config.json.new" "$DIR/config.json" || exit 1
+  restart_xray=1
 fi
-
-if [ -d /opt/clash ] && ! cmp -s "$TMP_DIR/clash.yaml" "$CLASH_CONF"; then
+if ! cmp -s "$TMP_DIR/clash.yaml" "$CLASH_CONF"; then
   cp "$TMP_DIR/clash.yaml" "$CLASH_CONF.new" && mv "$CLASH_CONF.new" "$CLASH_CONF" || exit 1
-  /etc/init.d/clash restart 2>/dev/null
-  log "SSClash: список серверов обновлён"
+  restart_clash=1
 fi
-
 if [ "$PLAN_WAS_OFF" = 1 ] && [ ! -f "$PLAN_OFF" ]; then
-  /etc/init.d/xray-sub restart 2>/dev/null
-  /etc/init.d/clash restart 2>/dev/null
-  log "Тариф подтверждён, VPN снова включён"
+  restart_clash=1; restart_xray=1
+fi
+if [ "$restart_clash" = 1 ]; then
+  /etc/init.d/clash restart 2>/dev/null || { log "Ошибка запуска SSClash"; exit 1; }
+  log "SSClash: список серверов обновлён"
+elif [ "$CONNECTA_INSTALL" = 1 ] && ! pidof clash >/dev/null && ! pidof mihomo >/dev/null; then
+  /etc/init.d/clash start || { log "Ошибка запуска SSClash"; exit 1; }
+fi
+if [ "$restart_xray" = 1 ] || [ "$CONNECTA_INSTALL" = 1 ]; then
+  /etc/init.d/xray-sub enable
+  /etc/init.d/xray-sub restart 2>/dev/null || { log "Не удалось перезапустить Xray"; exit 1; }
+  log "Xray: профиль и WAN применены"
 fi
 
 if [ -s /etc/connecta/devices.list ]; then
@@ -849,9 +1184,68 @@ ui_install() {  # ui_install ССЫЛКА
   return 0
 }
 
+# Проверяем фактическую службу, а не только имя из настроек.
+wan_status() {
+  net=$(wan_network)
+  dev=$(wan_device "$net") || dev=""
+  echo "WAN: $net → ${dev:-не найден}"
+  cfg=$(ubus call service list '{"name":"xray-sub"}' 2>/dev/null |
+    jq -r '.["xray-sub"].instances[]? | select(.running) | .command[-1]' | head -1)
+  case "$cfg" in
+    /var/run/connecta-xray.json)
+      bound=$(jq -r '[.outbounds[].streamSettings.sockopt.interface | strings] | unique | join(", ")' "$cfg")
+      echo "Xray: ${bound:-нет привязки}, метка 2" ;;
+    /etc/xray-sub/config.json) echo "Нет привязки Xray. Задайте сеть командой connecta wan <сеть>."; return 1 ;;
+    *) echo "Xray не запущен или статус недоступен."; return 1 ;;
+  esac
+}
+
+check_profiles() {
+  # Проверка каждого SOCKS отдельно, без массового запуска и без выбора общей группы.
+  jq -r --arg port "$1" '
+    . as $c | .inbounds[] | select(.protocol=="socks")
+    | select($port=="" or (.port|tostring)==$port)
+    | ("c"+(.tag|ltrimstr("in-"))+"-") as $prefix
+    | [.port, any($c.outbounds[];
+        ((.tag // "") | startswith($prefix)) and .protocol!="freedom" and .protocol!="blackhole" and .protocol!="dns" and .protocol!="loopback")]
+    | @tsv' "$cfg" | while read -r port usable; do
+      printf '%s — ' "$port"
+      if [ "$usable" != true ]; then echo "нет поддерживаемых VPN-выходов"; continue; fi
+      result=$(curl -q -s --noproxy '' -o /dev/null -w '%{http_code} %{time_total}' --max-time 12 \
+        -x "socks5h://127.0.0.1:$port" https://www.gstatic.com/generate_204)
+      rc=$?
+      case "$rc:$result" in
+        "0:204 "*) echo "HTTP 204, ${result#* } с" ;;
+        28:*) echo "тайм-аут (12 с)" ;;
+        *) echo "ошибка curl $rc, HTTP ${result%% *}" ;;
+      esac
+    done
+}
+
 case "$1" in
+  wan)
+    . /etc/xray-sub/wan.sh
+    case "$2" in
+      '') wan_status; exit $? ;;
+      auto) wan_device wan >/dev/null || { echo "Сеть wan сейчас недоступна."; exit 1; }
+            rm -f "$CF/wan" ;;
+      lan|loopback|*[!a-zA-Z0-9_-]*) echo "Укажите имя внешней сети OpenWrt, например wan."; exit 1 ;;
+      *) wan_device "$2" >/dev/null || { echo "Сеть $2 не активна или не подходит."; exit 1; }
+         printf '%s\n' "$2" > "$CF/wan.new" && mv "$CF/wan.new" "$CF/wan" || exit 1 ;;
+    esac
+    /etc/init.d/xray-sub restart || exit 1
+    if [ -s "$CF/sub2" ]; then /usr/bin/xray-sub-update.sh >/dev/null || echo "Для второй подписки повторите xray-sub-update.sh"; fi
+    echo "Настройка применена. Проверка: connecta wan" ;;
+  check-start) exec /etc/xray-sub/startcheck.sh ;;
+  check)
+    . /etc/xray-sub/wan.sh
+    wan_status || exit 1
+    if [ -n "$2" ] && ! jq -e --arg p "$2" 'any(.inbounds[]; .protocol=="socks" and (.port|tostring)==$p)' "$cfg" >/dev/null; then
+      echo "Нет такого порта профиля."; exit 1
+    fi
+    check_profiles "$2" ;;
   devices)
-    /usr/bin/connecta-ks.sh devices | jq -r '.devices[] |
+    /usr/bin/connecta-ks.sh devices "$2" "$3" | jq -r '.devices[] |
       [if .direct then "Без VPN" elif .country then .country + (if .missing then " (нет в подписке)" else "" end)
        else "Общие правила" end, .mac, .ip, .name,
        (if .online then "Онлайн" else "Офлайн" end), (.download // "-"), (.upload // "-"),
@@ -931,18 +1325,19 @@ case "$1" in
   killswitch|ks)
     case "$2" in
       on)
-        if [ -f /etc/xray-sub/plan-off ]; then echo "VPN сейчас выключен из-за тарифа — защита включится после его продления."
+        if [ -f /etc/xray-sub/plan-off ]; then echo "VPN сейчас выключен из-за тарифа — интернет будет заблокирован."
         elif ! vpn_on; then echo "VPN сейчас не запущен: включение отрежет интернет. Сначала запустите VPN (/etc/init.d/clash start)."; exit 1; fi
-        touch "$CF/killswitch"; /etc/init.d/connecta-ks enable 2>/dev/null; /usr/bin/connecta-ks.sh apply || exit 1
+        rm -f "$CF/killswitch-off"; touch "$CF/killswitch"; /etc/init.d/connecta-ks enable 2>/dev/null; /usr/bin/connecta-ks.sh apply || exit 1
         echo "Защита включена для устройств по общим правилам. Исключения по MAC работают напрямую."
         echo "Выключить: connecta killswitch off" ;;
       off)
-        rm -f "$CF/killswitch"; /usr/bin/connecta-ks.sh apply || exit 1
-        echo "Защита выключена." ;;
+        touch "$CF/killswitch-off" || exit 1; rm -f "$CF/killswitch"; /usr/bin/connecta-ks.sh apply || exit 1
+        echo "Дополнительная защита выключена. DNS, IPv6 и перехватываемые TCP/UDP остаются защищены. Прямой доступ — в режиме «Без VPN» для выбранного устройства." ;;
       ""|status)
-        if [ ! -f "$CF/killswitch" ]; then echo "Защита «нет VPN — нет интернета»: выключена. Включить: connecta killswitch on"
+        if ! nft list table inet connecta_guard >/dev/null 2>&1; then echo "Правила защиты LAN не загружены. Проверьте /usr/bin/connecta-ks.sh apply"; exit 1
+        elif [ ! -f "$CF/killswitch" ]; then echo "Защита TCP/UDP, IPv6 и DNS действует. Для остальных протоколов: connecta killswitch on"
         elif nft list table inet connecta_ks >/dev/null 2>&1; then echo "Защита «нет VPN — нет интернета»: включена и действует."
-        else echo "Защита включена, но сейчас не действует (VPN выключен по тарифу или правило не загружено): connecta killswitch on"; fi ;;
+        else echo "Защита включена, но сейчас не действует (правило не загружено): connecta killswitch on"; fi ;;
       *) echo "connecta killswitch on | off"; exit 1 ;;
     esac ;;
   ui)
@@ -1002,8 +1397,11 @@ case "$1" in
     echo "connecta del <сайт>        — снова через VPN"
     echo "connecta list              — список исключений"
     echo "connecta devices           — устройства домашней сети и их режимы"
+    echo "connecta devices day|week|month [N] — трафик за текущий период или N периодов назад"
     echo "connecta rename <MAC> 'Имя' — имя устройства в Connecta (пустая строка сбрасывает имя)"
     echo "connecta countries         — список стран из основной подписки"
+    echo "connecta wan [сеть|auto]   — показать или выбрать сеть провайдера для Xray"
+    echo "connecta check [порт]      — проверить профили по одному через Xray"
     echo "connecta country <MAC> 'название' — выбрать страну для устройства"
     echo "connecta bypass <MAC>      — без VPN и защиты для этого устройства"
     echo "connecta restore <MAC>     — вернуть общие правила устройства"
@@ -1076,13 +1474,13 @@ dns_running() {
     tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep -qFx -- '--pid-file=/var/run/connecta-dns.pid'
 }
 
-# Статистика хранится только в ядре. Смена страны и пересборка правил
-# не должны её сбрасывать. Для старых ядер без egress — приём по IP.
+# Смена страны и пересборка правил не сбрасывают счётчики ядра.
+# Для старых ядер без egress — приём по IP.
 stats_init() {
   STATS=off
   info=/tmp/connecta-stats.info
   if [ -r "$info" ]; then
-    read -r family iface since < "$info"
+    read -r family iface since generation < "$info"
     case "$family" in
       inet|netdev)
         if [ "$iface" = "$LAN" ] && nft list chain "$family" connecta_stats from_lan 2>/dev/null | grep -q 'hook '; then
@@ -1139,13 +1537,15 @@ EONFT
     return 1
   fi
   since=$(date +%s)
-  echo "$STATS $LAN $since" > "$info"
+  generation="$since-$$"
+  echo "$STATS $LAN $since $generation" > "$info"
 }
 
 # Текстовый вывод также работает в сборках nft без JSON.
 stats_dump() {
   [ "$STATS" != off ] || return 0
-  nft -nn list table "$STATS" connecta_stats 2>/dev/null | awk '
+  nft -nn list table "$STATS" connecta_stats > "$w/nft" 2>/dev/null || return 1
+  awk '
     $1=="set" {kind=$2; next}
     $1=="}" {kind=""}
     kind!="" {
@@ -1154,7 +1554,7 @@ stats_dump() {
         if ($i=="counter" && $(i+3)=="bytes") print kind,tolower($(i-1)),$(i+4)
         if (kind=="recent" && ($i=="timeout" || $i=="expires") && $(i-1) ~ /:/) print kind,tolower($(i-1)),1
       }
-    }'
+    }' "$w/nft"
 }
 
 # Локальная панель. Не передаём в LuCI историю адресов, домены или ключи.
@@ -1190,33 +1590,12 @@ wifi_macs() {
   done
 }
 
-devices() (
-  catalog
-  umask 077
-  w=$(mktemp -d /tmp/connecta-view.XXXXXX) || exit 1
-  trap 'rm -f "$w/traffic" "$w/live" "$w/wifi"; rmdir "$w"' EXIT
-  stats_init || true
-  stats_dump > "$w/traffic"
-  wifi_macs > "$w/wifi"
+client_rows() {
   labels=/dev/null
   [ ! -r "$LABELS" ] || labels="$LABELS"
-  base=''
-  panel=false
-  : > "$w/live"
-  if [ ! -f /etc/xray-sub/plan-off ] && live_routes > "$w/live"; then
-    panel=true
-    base=$(default_profile)
-  else
-    : > "$w/live"
-  fi
-  routed=false
-  if [ ! -f /etc/xray-sub/plan-off ] && nft list table inet connecta_routes >/dev/null 2>&1 &&
-     nft list chain inet clash proxy >/dev/null 2>&1; then routed=true; fi
   leases=$(uci -q get 'dhcp.@dnsmasq[0].leasefile')
   # Один файл dnsmasq может содержать и аренды из гостевых сетей.
   nets=$(ip -4 addr show dev "$LAN" 2>/dev/null | awk '$1=="inet" {printf "%s ",$2}')
-  active=false
-  if dns_running && nft list table inet connecta_devices >/dev/null 2>&1; then active=true; fi
   {
     awk -v now="$(date +%s)" -v nets="$nets" '
       function addr(ip, oct) {
@@ -1240,8 +1619,260 @@ devices() (
       }'
     awk 'NF==1 {print $1, "saved"} NF==2 {print $1, "country", $2}' "$LIST" 2>/dev/null
     jq -r 'keys[] + " named"' "$labels" 2>/dev/null
-  } | awk -v re="$MAC_RE" '$1 ~ re && $1!="00:00:00:00:00:00"' |
-    jq -Rn --argjson active "$active" --argjson routed "$routed" --argjson catalog "$countries" \
+  } | awk -v re="$MAC_RE" '$1 ~ re && $1!="00:00:00:00:00:00"'
+}
+
+# Файлы за последние 120 календарных дней. В RAM храним сутки и положение
+# каждого счётчика одной атомарной записью. После перезагрузки ядро и RAM
+# начинают с нуля, а итог за сегодня берётся с диска ровно один раз.
+HISTORY="$CF/traffic"
+RAM=/tmp/connecta-traffic
+date_key() { TZ=UTC0 date -d "@$1" +%Y-%m-%d; }
+calendar() {
+  now=$(date +%s) || return 1
+  today=$(date -d "@$now" +%Y-%m-%d) || return 1
+  # Дата — по часам роутера. Календарная арифметика — в UTC, без сдвига на DST.
+  noon=$(TZ=UTC0 date -d "$today 12:00:00" +%s) || return 1
+  cutoff=$(date_key "$((noon-119*86400))") || return 1
+}
+day_files() {
+  for f in "$HISTORY"/????-??-??; do
+    [ -f "$f" ] || continue
+    name=${f##*/}
+    case "$name" in *[!0-9-]*) continue ;; esac
+    printf '%s\n' "$name"
+  done
+}
+write_day() {
+  case "$1" in ????-??-??|legacy) ;; *) return 1 ;; esac
+  awk '$1=="D"' "$2" | LC_ALL=C sort > "$w/daily" || return 1
+  dest="$HISTORY/$1"
+  cmp -s "$w/daily" "$dest" && return 0
+  mkdir -p "$HISTORY" || return 1
+  available=$(df -k "$HISTORY" 2>/dev/null | awk 'END {print $(NF-2)}')
+  case "$available" in ''|*[!0-9]*) ;; *) [ "$available" -ge 512 ] || return 1 ;; esac
+  cp "$w/daily" "$HISTORY/.new" && mv "$HISTORY/.new" "$dest"
+}
+checkpoint() {
+  write_day "$1" "$2" || return 1
+  echo "$now" > "$RAM/saved"
+  for name in $(day_files); do
+    [ "$name" \< "$cutoff" ] || break
+    rm -f "$HISTORY/$name"
+  done
+}
+
+# S — дата, время и поколение таблицы nft. B — предыдущее значение.
+# D — итог по MAC. Для приёма в режиме inet сначала считаем прирост IP,
+# затем относим его к текущему MAC, не перенося весь объём при смене DHCP.
+advance() {
+  awk -v day="$1" -v stamp="$now" -v gen="$generation" -v re="$MAC_RE" \
+      -v own="$(cat "/sys/class/net/$LAN/address" 2>/dev/null)" '
+    BEGIN { print "S",day,stamp,gen }
+    FILENAME==ARGV[1] {
+      client[$1]=1
+      if ($2=="lease" || $2=="neighbor") owner[$3]=$1
+      if ($2=="lease" && $4!="*" && $4!="") hostname[$1]=$4
+      next
+    }
+    FILENAME==ARGV[2] {
+      if ($1=="S") same=($4==gen)
+      if ($1=="B" && same) { before[$2,$3]=$4; last[$2,$3]=$5 }
+      if ($1=="D" && $2 ~ re) {
+        up[$2]=$3; down[$2]=$4; saved[$2]=$5; known[$2]=1
+      }
+      next
+    }
+    $1=="sent" || $1=="received" || $1=="rx4" || $1=="rx6" {
+      mac=$2
+      if ($1=="rx4" || $1=="rx6") {
+        mac=owner[$2]
+        if (mac=="") mac=last[$1,$2]
+      }
+      if ($3 !~ /^[0-9]+$/) next
+      # Не добавляем в список новые устройства только по служебным кадрам.
+      if (!(mac in client) && !(mac in known) && last[$1,$2]!=mac) mac=""
+      print "B",$1,$2,$3,mac
+      if (mac !~ re || mac=="00:00:00:00:00:00" || mac==own) next
+      delta=($3+0)-(before[$1,$2]+0)
+      if (delta<0) delta=$3+0
+      if (!delta) next
+      if ($1=="sent") up[mac]+=delta
+      else down[mac]+=delta
+      known[mac]=1
+    }
+    END {
+      for (m in known) {
+        h=hostname[m]; if (h=="") h=saved[m]; if (h=="") h="*"
+        printf "D %s %.0f %.0f %s\n",m,up[m],down[m],h
+      }
+    }' "$w/rows" "$2" "$w/traffic" > "$3"
+}
+
+account() {
+  state="$RAM/state"
+  oldday=''; previous=0; lastsave=0
+  [ ! -s "$state" ] || read -r tag oldday previous oldgen < "$state"
+  [ ! -s "$RAM/saved" ] || read -r lastsave < "$RAM/saved"
+  if [ "$now" -lt 1767225600 ] || [ "$today" \< "$oldday" ]; then return 2; fi
+  if [ -z "$oldday" ]; then
+    newest=$(day_files | tail -1)
+    [ ! "$today" \< "$newest" ] || return 2
+  fi
+  if [ "$STATS" = off ]; then
+    if [ -n "$oldday" ] && [ "$1" = flush ]; then checkpoint "$oldday" "$state" || return 1; fi
+    return 0
+  fi
+  generation=${generation:-legacy-$since}
+  src="$state"
+  if [ "$oldday" != "$today" ]; then
+    : > "$w/seed" || return 1
+    if [ -n "$oldday" ]; then
+      # При опросе на границе суток последняя минута относится ко вчерашнему дню.
+      if [ "$((now-previous))" -le 90 ] && [ "$oldgen" = "$generation" ]; then
+        advance "$oldday" "$state" "$w/end" || return 1
+        src="$w/end"
+      fi
+      checkpoint "$oldday" "$src" || return 1
+      awk '$1=="S" || $1=="B"' "$src" > "$w/seed" || return 1
+    elif [ "$generation" = "legacy-$since" ] && [ "$(date -d "@$since" +%Y-%m-%d)" != "$today" ]; then
+      # Сумму из 2026122501, накопленную за несколько суток, нельзя разбить по дням.
+      advance legacy /dev/null "$w/end" || return 1
+      if grep -q '^D ' "$w/end"; then write_day legacy "$w/end" || return 1; fi
+      awk '$1=="S" || $1=="B"' "$w/end" > "$w/seed" || return 1
+    fi
+    if [ -f "$HISTORY/$today" ]; then cat "$HISTORY/$today" >> "$w/seed" || return 1; fi
+    src="$w/seed"
+  fi
+  advance "$today" "$src" "$w/next" && mv "$w/next" "$state" || return 1
+  if [ "$1" = flush ] || [ "$((now-lastsave))" -ge 3600 ] || [ "$now" -lt "$lastsave" ]; then
+    checkpoint "$today" "$state" || return 1
+  fi
+  return 0
+}
+
+# Короткая блокировка для одновременного опроса LuCI, cron и остановки службы.
+collect() (
+  mkdir -p "$RAM" || exit 1
+  n=0
+  while ! mkdir "$RAM/lock" 2>/dev/null; do
+    n=$((n+1)); [ "$n" -lt 5 ] || exit 1
+    sleep 1
+  done
+  trap 'rmdir "$RAM/lock"' EXIT
+  trap 'exit 1' HUP TERM INT
+  calendar || exit 1
+  client_rows > "$w/rows" || exit 1
+  stats_init || STATS=off
+  stats_dump > "$w/traffic" || STATS=off
+  rc=0
+  account "$1" || rc=$?
+  printf '%s %s %s %s %s %s\n' "$STATS" "${since:-0}" "$today" "$noon" "$cutoff" "$rc" > "$w/meta"
+  if [ "$rc" != 0 ]; then
+    [ -f "$RAM/error" ] || logger -t connecta "Не удалось сохранить трафик. Проверьте часы и место в /overlay."
+    echo "$rc" > "$RAM/error"
+  else
+    rm -f "$RAM/error"
+  fi
+  if [ "$1" = view ]; then
+    [ ! -f "$RAM/state" ] || cp "$RAM/state" "$w/state"
+    return 0
+  fi
+  return "$rc"
+)
+traffic_work() {
+  umask 077
+  w=$(mktemp -d /tmp/connecta-view.XXXXXX) || exit 1
+  trap 'rm -f "$w/traffic" "$w/live" "$w/wifi" "$w/rows" "$w/seed" "$w/nft" "$w/meta" "$w/daily" "$w/next" "$w/end" "$w/state" "$w/sums"; rmdir "$w"' EXIT
+}
+sample() (
+  traffic_work
+  collect "$1"
+)
+
+period_totals() {
+  period=${1:-day}
+  offset=${2:-0}
+  case "$offset" in 0|[1-9]|[1-9][0-9]|1[01][0-9]) ;; *) return 1 ;; esac
+  case "$period" in
+    day)
+      first=$(date_key "$((noon-offset*86400))")
+      last=$first ;;
+    week)
+      weekday=$(TZ=UTC0 date -d "@$noon" +%u)
+      monday=$((noon-(weekday-1+offset*7)*86400))
+      first=$(date_key "$monday")
+      last=$(date_key "$((monday+6*86400))") ;;
+    month)
+      year=${today%%-*}; mo=${today#*-}; mo=${mo%-*}
+      index=$((year*12+${mo#0}-1-offset))
+      first=$(printf '%04d-%02d-01' "$((index/12))" "$((index%12+1))")
+      next=$(printf '%04d-%02d-01' "$(((index+1)/12))" "$(((index+1)%12+1))")
+      nextnoon=$(TZ=UTC0 date -d "$next 12:00:00" +%s) || return 1
+      last=$(date_key "$((nextnoon-86400))") ;;
+    legacy) first=''; last=''; offset=0 ;;
+    *) return 1 ;;
+  esac
+  legacy=false
+  [ ! -s "$HISTORY/legacy" ] || legacy=true
+  [ ! "$last" \> "$today" ] || last="$today"
+  memday=''
+  [ ! -s "$w/state" ] || read -r tag memday rest < "$w/state"
+  earliest="$today"
+  set --
+  if [ "$period" = legacy ]; then
+    [ "$legacy" = true ] && set -- "$HISTORY/legacy"
+  else
+    for name in $(day_files); do
+      [ ! "$name" \< "$cutoff" ] || continue
+      [ ! "$name" \< "$earliest" ] || earliest=$name
+      if [ "$name" != "$memday" ] && [ ! "$name" \< "$first" ] && [ ! "$name" \> "$last" ]; then
+        set -- "$@" "$HISTORY/$name"
+      fi
+    done
+    if [ -n "$memday" ] && [ ! "$memday" \< "$first" ] && [ ! "$memday" \> "$last" ]; then
+      set -- "$@" "$w/state"
+    fi
+  fi
+  days=$#
+  saved=0
+  [ ! -r "$RAM/saved" ] || read -r saved < "$RAM/saved"
+  awk -v re="$MAC_RE" '
+    $1=="D" && $2 ~ re && $3~/^[0-9]+$/ && $4~/^[0-9]+$/ {
+      up[$2]+=$3; down[$2]+=$4; if ($5!="*") host[$2]=$5
+    }
+    END {
+      for (m in up) printf "%s history %.0f %.0f %s\n",m,up[m],down[m],(host[m] ? host[m] : "*")
+    }' /dev/null "$@" > "$w/sums"
+}
+
+devices() (
+  catalog
+  traffic_work
+  collect view || exit 1
+  read -r STATS since today noon cutoff failure < "$w/meta" || exit 1
+  period_totals "$1" "$2" || exit 1
+  active=false
+  if dns_running && nft list table inet connecta_devices >/dev/null 2>&1; then active=true; fi
+  wifi_macs > "$w/wifi"
+  labels=/dev/null
+  [ ! -r "$LABELS" ] || labels="$LABELS"
+  base=''
+  panel=false
+  : > "$w/live"
+  if [ ! -f /etc/xray-sub/plan-off ] && live_routes > "$w/live"; then
+    panel=true
+    base=$(default_profile)
+  else
+    : > "$w/live"
+  fi
+  routed=false
+  if [ ! -f /etc/xray-sub/plan-off ] && nft list table inet connecta_routes >/dev/null 2>&1 &&
+     nft list chain inet clash proxy >/dev/null 2>&1; then routed=true; fi
+  cat "$w/rows" "$w/sums" |
+    jq -Rn --arg period "$period" --argjson offset "$offset" --arg first "$first" --arg last "$last" \
+      --arg earliest "$earliest" --arg today "$today" --argjson days "$days" --argjson legacy "$legacy" \
+      --argjson failure "$failure" --arg saved "$saved" --argjson active "$active" --argjson routed "$routed" --argjson catalog "$countries" \
       --argjson panel "$panel" --arg base "$base" --slurpfile live "$w/live" \
       --rawfile traffic "$w/traffic" --rawfile wifi "$w/wifi" --slurpfile labels "$labels" \
       --arg stats "$STATS" --arg since "$since" '
@@ -1260,7 +1891,8 @@ devices() (
         (map(select(.[1]=="neighbor")) | sort_by(.[3]!="1") | map(.[2])) as $ips |
         (($ips+[$lease[2]]) | map(select(.!=null)) | unique) as $addresses |
         (map(select(.[1]=="country") | .[2] | try @base64d) | first) as $country |
-        (if $lease[3]=="*" then "" else ($lease[3] // "") end) as $host |
+        (map(select(.[1]=="history")) | first) as $usage |
+        ([$lease[3],$usage[4]] | map(select(.!=null and .!="*")) | first // "") as $host |
         ([$addresses[] as $ip | $live[0][$ip][]?] | unique) as $paths |
         (any(.[]; .[1]=="neighbor" and .[3]=="1") or ($stations|index($mac))!=null
           or $meter.recent[$mac]==1) as $online |
@@ -1270,14 +1902,13 @@ devices() (
          alias:($prefs.name // ""), hostname:$host, icon:($prefs.icon // "auto"),
          online:$online, profiles:($paths - ["DIRECT","REJECT","REJECT-DROP"]),
          directNow:($paths|index("DIRECT")!=null),
-         upload:(if $stats!="off" then $meter.sent[$mac] // 0 else null end),
-         download:(if $stats=="netdev" then $meter.received[$mac] // 0
-           elif $stats=="inet" and ($addresses|length)>0 then
-             ([$addresses[] as $a | $meter.rx4[$a] // $meter.rx6[$a] // 0] | add)
-           else null end),
+         upload:(if $usage then ($usage[2]|tonumber) elif $days>0 then 0 else null end),
+         download:(if $usage then ($usage[3]|tonumber) elif $days>0 then 0 else null end),
          ip: (($ips | map(select(contains(":")|not)) | first) // $lease[2] // $ips[0] // "")}
       ) | sort_by((.online|not), (.direct|not), (.country==null), .name, .mac)
         | {devices:., countries:$names, active:$active, routed:$routed,
+           history:{period:$period, offset:$offset, first:$first, last:$last, earliest:$earliest,
+             today:$today, days:$days, legacy:$legacy, failure:$failure, saved:($saved|tonumber? // 0)},
            panel:$panel, defaultProfile:$base, stats:$stats, since:($since|tonumber? // 0)}'
 )
 
@@ -1285,6 +1916,8 @@ devices() (
 # не отменяет обычную фильтрацию в fw4. SSClash пропускает routing-mark 2
 # в CLASH_MARK до блокировки QUIC и установки метки TPROXY (priority -150).
 rules() {
+  echo 'add table inet connecta_guard'
+  echo 'delete table inet connecta_guard'
   echo 'add table inet connecta_devices'
   echo 'delete table inet connecta_devices'
   echo 'add table inet connecta_ks'
@@ -1340,14 +1973,42 @@ table inet connecta_devices {
 }
 EONFT
   fi
-  if [ -f "$CF/killswitch" ] && [ ! -f /etc/xray-sub/plan-off ]; then
+  # Клиенты LAN не используют сторонние upstream dnsmasq даже при остановке
+  # SSClash. Для исключённых MAC сохраняется прежний путь через порт 10553.
+  # Метка выставляется до SSClash. NAT не затрагивает DNS самого роутера.
+  cat <<EONFT
+table inet connecta_guard {
+  chain dns_mark {
+    type filter hook prerouting priority -152; policy accept;
+    $skip
+    iifname "$LAN" meta l4proto { tcp, udp } th dport 53 meta mark set 2
+  }
+  chain dns_redirect {
+    type nat hook prerouting priority -110; policy accept;
+    $skip
+    iifname "$LAN" meta l4proto { tcp, udp } th dport 53 counter redirect to :7874
+  }
+  chain dns_input {
+    type filter hook input priority -10; policy accept;
+    $skip
+    iifname "$LAN" meta l4proto { tcp, udp } th dport 53 counter reject
+  }
+  chain no_bypass {
+    type filter hook forward priority -11; policy accept;
+    $skip
+    iifname "$LAN" meta l4proto { tcp, udp } th dport 53 counter reject
+    iifname "$LAN" meta l4proto { tcp, udp } ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } counter reject
+    iifname "$LAN" ip6 daddr != { fc00::/7, fe80::/10, ff00::/8 } counter reject
+  }
+}
+EONFT
+  if [ -f "$CF/killswitch" ]; then
     cat <<EONFT
 table inet connecta_ks {
   chain forward {
     type filter hook forward priority -10; policy accept;
     $skip
     iifname "$LAN" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } counter reject
-    iifname "$LAN" ip6 daddr != { fc00::/7, fe80::/10, ff00::/8 } counter reject
   }
 }
 EONFT
@@ -1401,7 +2062,8 @@ apply_rules() {
 }
 
 case "$1" in
-  devices) devices; exit $? ;;
+  devices) devices "$2" "$3"; exit $? ;;
+  sample|flush) sample "$1"; exit $? ;;
   off|stop) nft delete table inet connecta_ks 2>/dev/null; exit 0 ;;
   bypass|restore|country|rename)
     mac=$(printf '%s' "$2" | tr A-F a-f)
@@ -1436,10 +2098,10 @@ if [ "$1" = rename ]; then
   exit 0
 fi
 if [ "$1" = apply ]; then
-  stats_init || true
+  sample sample || true
   apply_rules "$LIST" && exit 0
   # При сбое отдельного DNS на старте защита остальных должна работать.
-  if [ -f "$CF/killswitch" ] && ! nft list table inet connecta_ks >/dev/null 2>&1; then
+  if ! nft list table inet connecta_guard >/dev/null 2>&1 || { [ -f "$CF/killswitch" ] && ! nft list table inet connecta_ks >/dev/null 2>&1; }; then
     macs=''; routes=''; rules | nft -f -
   fi
   exit 1
@@ -1485,7 +2147,7 @@ put /etc/init.d/connecta-ks <<'EOF'
 START=18
 STOP=10
 start() { /usr/bin/connecta-ks.sh apply; }
-stop() { /usr/bin/connecta-ks.sh off; }
+stop() { /usr/bin/connecta-ks.sh flush; }
 EOF
 /etc/init.d/connecta-ks enable
 
@@ -1508,7 +2170,7 @@ state() {
   lan=$(uci -q get network.lan.ipaddr | cut -d/ -f1)
   ab=false; [ -f "$CF/abroad" ] && ab=true
   ks=false; [ -f "$CF/killswitch" ] && ks=true
-  ksa=false; nft list table inet connecta_ks >/dev/null 2>&1 && ksa=true
+  ksa=false; nft list table inet connecta_ks >/dev/null 2>&1 && nft list table inet connecta_guard >/dev/null 2>&1 && ksa=true
   run=false; { pidof clash >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1; } && run=true
   off=false; [ -f /etc/xray-sub/plan-off ] && off=true
   jq -n --arg ver "$ver" --arg plan "$plan" --arg ui "$ui" --arg secret "$sec" --arg lan "$lan" \
@@ -1555,7 +2217,7 @@ status() {
 
 case "$1" in
   state) state ;;
-  devices) /usr/bin/connecta-ks.sh devices ;;
+  devices) /usr/bin/connecta-ks.sh devices "$2" "$3" ;;
   run) shift; run "$@" ;;
   status) status ;;
   *) echo '{"error":"usage"}' ;;
@@ -1761,6 +2423,15 @@ function deviceSection(data) {
 		'.ca-dev .ca-id,.ca-dev .ca-choice,.ca-dev .ca-title,.ca-dev .ca-top{display:flex;align-items:center;gap:8px;min-width:0}',
 		'.ca-dev .ca-title{gap:4px}.ca-dev .ca-title strong{overflow-wrap:anywhere}',
 		'.ca-dev .ca-top{justify-content:space-between;flex-wrap:wrap;padding:6px 0 10px}',
+		'.ca-dev .ca-history{border:1px solid rgba(128,140,159,.28);background:rgba(95,142,202,.055);padding:12px;border-radius:9px;margin:0 0 12px}',
+		'.ca-dev .ca-bar,.ca-dev .ca-tabs,.ca-dev .ca-nav,.ca-dev .ca-summary{display:flex;align-items:center;gap:6px;flex-wrap:wrap}',
+		'.ca-dev .ca-bar{justify-content:space-between;gap:10px}.ca-dev .ca-tabs{gap:3px}',
+		'.ca-dev .ca-tabs button,.ca-dev .ca-nav button{font:inherit;text-transform:none;cursor:pointer;min-height:30px;padding:4px 10px;color:inherit;box-shadow:none;background:transparent;border:1px solid transparent;border-radius:6px}',
+		'.ca-dev .ca-tabs button[aria-pressed=true]{color:white;background:#2365ae}.ca-dev .ca-nav button{border-color:rgba(128,140,159,.35)}',
+		'.ca-dev .ca-history button:disabled{opacity:.42;cursor:default}.ca-dev .ca-history button:hover:not(:disabled):not([aria-pressed=true]){background:rgba(95,142,202,.13)}',
+		'.ca-dev .ca-nav strong{padding:0 5px;text-align:center}.ca-dev .ca-summary{margin-top:12px;gap:5px 16px;font-variant-numeric:tabular-nums}',
+		'.ca-dev .ca-summary b{font-size:1.28em}.ca-dev .ca-coverage{opacity:.75;font-size:.92em;margin-left:auto}',
+		'@container (max-width:545px){.ca-dev .ca-history{padding:9px}.ca-dev .ca-coverage{margin-left:0}.ca-dev .ca-summary b{width:100%}.ca-dev .ca-nav{gap:4px}.ca-dev .ca-nav button{padding:4px 8px}}',
 		'.ca-dev .ca-glyph{display:grid;place-items:center;flex:none;width:36px;height:36px;border-radius:10px;background:rgba(65,126,207,.12);color:#4282cd}',
 		'.ca-dev .ca-edit{background:transparent;box-shadow:none;padding:4px;border:0;color:inherit;opacity:.7;cursor:pointer;line-height:1}',
 		'.ca-dev .ca-edit:hover{opacity:1;color:#3681d3}.ca-dev .ca-status{display:flex;gap:5px;align-items:center;font-size:.92em}',
@@ -1774,14 +2445,66 @@ function deviceSection(data) {
 		'@container (max-width:545px){.ca-dev .ca-line{grid-template-columns:minmax(0,1fr);gap:8px;padding:14px 0}.ca-dev .ca-stats{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px}}'
 	].join('\n');
 	var body = E('div'), totals = E('strong'), note = E('p', { 'class': 'ca-note' });
+	var historyBox = E('div', { 'class':'ca-history' });
+	var period = 'day', offset = 0;
 	var refresh = btn('Обновить список', '', function() { return loadDevices(true); });
 	var root = E('div', { 'class': 'ca-dev' }, [
-		E('style', {}, [ document.createTextNode(css) ]), E('div', { 'class': 'ca-top' }, [totals,refresh]), body, note
+		E('style', {}, [ document.createTextNode(css) ]), E('div', { 'class': 'ca-top' }, [totals,refresh]), historyBox, body, note
 	]);
 	function textNode(tag, cls, value) {
 		return E(tag, { 'class': cls }, [ document.createTextNode(value) ]);
 	}
 	function warning(t) { body.appendChild(textNode('div', 'ca-warning', t)); }
+	function showPeriod(s) {
+		var h = s.history;
+		historyBox.textContent = '';
+		historyBox.hidden = !h;
+		if (!h) return;
+		period = h.period; offset = h.offset;
+		var tabs = E('div', { 'class':'ca-tabs', 'role':'group', 'aria-label':'Период учёта' });
+		var nav = E('div', { 'class':'ca-nav' });
+		function control(label, title, mode, count, disabled) {
+			var b = E('button', { 'type':'button', 'title':title, 'aria-label':title,
+				'click':function() { return loadDevices(true, mode, count); } }, label);
+			b.disabled = !!disabled;
+			return b;
+		}
+		var modes = { day:'День', week:'Неделя', month:'Месяц' };
+		if (h.legacy) modes.legacy = 'До обновления';
+		Object.keys(modes).forEach(function(mode) {
+			var b = control(modes[mode], modes[mode], mode, 0);
+			b.setAttribute('aria-pressed', mode === period ? 'true' : 'false');
+			tabs.appendChild(b);
+		});
+		function dateLabel(day) {
+			return new Date(day + 'T12:00:00Z').toLocaleDateString('ru-RU', {
+				timeZone:'UTC', day:'numeric', month:'short', year:'numeric'
+			}).replace(/\s*г\.$/,'');
+		}
+		var legacy = period === 'legacy';
+		if (!legacy) {
+			var range = dateLabel(h.first);
+			if (h.last !== h.first) range += ' – ' + dateLabel(h.last);
+			nav.appendChild(control('‹','Предыдущий период',period,offset+1,h.first <= h.earliest || offset >= 119));
+			nav.appendChild(textNode('strong','',range));
+			nav.appendChild(control('›','Следующий период',period,offset-1,!offset));
+			if (offset) nav.appendChild(control('К текущему','К текущему периоду',period,0));
+		}
+		var down = 0, up = 0;
+		s.devices.forEach(function(d) { down += d.download || 0; up += d.upload || 0; });
+		var summary = E('div', { 'class':'ca-summary', 'aria-live':'polite' });
+		summary.appendChild(textNode('b','',h.days ? 'Всего ' + trafficSize(down+up) : 'Нет данных за период'));
+		if (h.days) {
+			summary.appendChild(textNode('span','','↓ Получено ' + trafficSize(down)));
+			summary.appendChild(textNode('span','','↑ Отправлено ' + trafficSize(up)));
+		}
+		var span = legacy ? 0 : 1 + (Date.parse(h.last) - Date.parse(h.first)) / 86400000;
+		if (span > 1) summary.appendChild(textNode('span','ca-coverage','Дней с данными ' + h.days + ' из ' + span));
+		historyBox.appendChild(E('div', { 'class':'ca-bar' }, [tabs,nav]));
+		historyBox.appendChild(summary);
+		if (h.failure === 2) warning('Проверьте время на роутере. Учёт приостановлен до синхронизации часов.');
+		else if (h.failure) warning('Не удалось сохранить расход. Проверьте свободное место на роутере.');
+	}
 	function connection(s, d) {
 		var paths = d.profiles || [], main = 'Нет соединений', sub = '';
 		if (!d.online) main = 'Офлайн';
@@ -1806,11 +2529,11 @@ function deviceSection(data) {
 		}
 		var online = s.devices.filter(function(d) { return d.online; }).length;
 		totals.textContent = 'Онлайн ' + online + ' из ' + s.devices.length;
-		var since = s.since > 1600000000 ? new Date(s.since * 1000).toLocaleString('ru-RU', {day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : 'запуска счётчиков';
-		note.textContent = (s.stats === 'off' ? 'Счётчики недоступны на этом роутере. ' :
-			'Трафик через роутер с ' + since + ', включая прямые соединения. ' +
-			(s.stats === 'inet' ? 'Полученный трафик оценён по текущим IP. ' : '')) +
-			'Статус учитывает Wi-Fi и недавнюю активность. Данные обновляются каждые 20 секунд.';
+		showPeriod(s);
+		note.textContent = (s.stats === 'off' ? 'Счётчики сейчас недоступны. ' : '') +
+			(period === 'legacy' ? 'Сумма из предыдущей версии без разбивки по датам. ' :
+			'За выбранный период показан только трафик. Статус и маршруты — текущие. История за 120 дней по времени роутера. ') +
+			(s.stats === 'inet' ? 'Приём оценён по IP. ' : '') + 'Обновление каждые 20 секунд.';
 		if (!s.active && s.devices.some(function(d) { return d.direct; }))
 			warning('Режим «Без VPN» не подтверждён. Проверьте правила и DNS.');
 		if (!s.devices.length) {
@@ -1870,12 +2593,19 @@ function deviceSection(data) {
 	function busy() {
 		return body.querySelector('.ca-choice button:not(:disabled)') || body.contains(document.activeElement);
 	}
-	function loadDevices(manual) {
+	function loadDevices(manual, mode, count) {
 		if (refresh.disabled || (!manual && (document.hidden || busy()))) return;
+		if (body.querySelector('.ca-choice button:not(:disabled)')) {
+			ui.addNotification(null, E('p', {}, 'Примените выбранный маршрут или верните прежнее значение перед обновлением списка.'));
+			return;
+		}
 		refresh.disabled = true;
-		return L.resolveDefault(fs.exec_direct(HELPER, [ 'devices' ], 'json'), null).then(function(s) {
+		var args = [ 'devices', mode || period, String(count == null ? offset : count) ];
+		return L.resolveDefault(fs.exec_direct(HELPER, args, 'json'), null).then(function(s) {
 			refresh.disabled = false;
-			if (manual || (s && !busy())) draw(s);
+			if (body.querySelector('.ca-choice button:not(:disabled)')) return;
+			if (s && (manual || !busy())) draw(s);
+			else if (!s && manual) ui.addNotification(null, E('p', {}, 'Не удалось прочитать статистику. Попробуйте ещё раз.'));
 		});
 	}
 	draw(data);
@@ -1934,9 +2664,9 @@ return view.extend({
 		]);
 
 		/* ---- Kill switch ---- */
-		var ksText = !st.killswitch ? 'выключена' : (st.ks_active ? 'включена и действует' : 'включена, но сейчас не действует (VPN выключен по тарифу)');
+		var ksText = !st.killswitch ? 'выключена' : (st.ks_active ? 'включена и действует' : 'включена, но правило не загружено');
 		var ksSec = section('Защита «нет VPN — нет интернета»',
-			'При остановке VPN интернет блокируется для устройств с общими правилами. Устройства из исключений продолжают работать напрямую.', [
+			'Базовая защита TCP/UDP, DNS и IPv6 работает постоянно. Этот переключатель блокирует прямую пересылку остальных протоколов. Для прямого доступа выберите режим «Без VPN» у нужного устройства.', [
 			row([
 				btn(st.killswitch ? 'Выключить защиту' : 'Включить защиту', st.killswitch ? '' : 'cbi-button-action', function() {
 					runJob('Защита «нет VPN — нет интернета»', [ 'killswitch', st.killswitch ? 'off' : 'on' ]);
@@ -2169,12 +2899,81 @@ put /etc/init.d/xray-sub <<'EOF'
 START=95
 STOP=10
 USE_PROCD=1
+. /etc/xray-sub/wan.sh
+
+# Повторно используем только успешный результат проверки того же WAN-конфига.
+# В ключ входят итоговые байты JSON, ядро и обе стандартные базы.
+# Xray при запуске всегда загружает конфигурацию заново.
+validation_key() {
+	local file h
+	command -v sha256sum >/dev/null || return 1
+	# Внешние наборы и дополнительные файлы могут меняться отдельно.
+	grep -Eiq 'ext(-ip|-domain)?:[^" ]+\.dat:|"(certificateFile|keyFile|filePath)"' "$1" && return 1
+	for file in "$1" /usr/bin/xray /usr/share/xray-sub/geoip.dat /usr/share/xray-sub/geosite.dat; do
+		[ -s "$file" ] || return 1
+		h=$(sha256sum < "$file") || return 1
+		[ -n "$h" ] || return 1
+		echo "$h"
+	done
+}
+validate_wan() {
+	local dir="$1" stamp=/etc/xray-sub/wan.valid use=0 temp
+	if validation_key "$dir/config.json" > "$dir/key"; then
+		use=1
+		if cmp -s "$dir/key" "$stamp"; then
+			return 0
+		fi
+	fi
+	XRAY_LOCATION_ASSET=/usr/share/xray-sub /usr/bin/xray run -test -c "$dir/config.json" >/dev/null 2>&1 || return 1
+	if [ "$use" = 1 ]; then
+		temp=$(mktemp /etc/xray-sub/.valid.XXXXXX) || return 0
+		cat "$dir/key" > "$temp" && mv -f "$temp" "$stamp" || rm -f "$temp"
+	fi
+	return 0
+}
+
+service_triggers() {
+	procd_add_interface_trigger "interface.*" "$(wan_network)" /etc/init.d/xray-sub reload
+}
 
 start_service() {
 	[ -f /etc/xray-sub/config.json ] || return 0
 	[ -f /etc/xray-sub/plan-off ] && return 0
+	local net dev tmp cfg=/etc/xray-sub/config.json
+	net=$(wan_network)
+	dev=$(wan_device "$net") || dev=""
+	if [ -n "$dev" ]; then
+		tmp=$(mktemp -d /var/run/connecta-xray.XXXXXX) || return 1
+		if ! (umask 077; wan_config "$dev" "$cfg" > "$tmp/config.json") ||
+		   ! validate_wan "$tmp"; then
+			rm -f "$tmp/config.json" "$tmp/key"; rmdir "$tmp"
+			logger -t xray-sub "Ошибка проверки конфигурации WAN $net ($dev)"
+			return 1
+		fi
+		rm -f "$tmp/key"
+		cfg=/var/run/connecta-xray.json
+		mv -f "$tmp/config.json" "$cfg" || { rm -f "$tmp/config.json"; rmdir "$tmp"; return 1; }
+		rmdir "$tmp"
+		logger -t xray-sub "Подключения к серверам через $net ($dev)"
+	elif [ -s /etc/connecta/wan ] || uci -q get network.wan >/dev/null 2>&1; then
+		logger -t xray-sub "Выбранный WAN $net недоступен, жду подключения"
+		return 0
+	else
+		logger -t xray-sub "WAN не найден. Задайте сеть провайдера: connecta wan <сеть>"
+		return 1
+	fi
+	# DNS Xray использует tcp+local://127.0.0.1:7874 (1EC2).
+	# Ждём фактический LISTEN, без фиксированной задержки на работающем DNS.
+	# При сбое DNS оставляем шанс запуститься профилям с IP-адресом сервера.
+	local attempt=0
+	while ! awk '$2 ~ /:1EC2$/ && $4=="0A" {ok=1} END{exit !ok}' /proc/net/tcp /proc/net/tcp6 2>/dev/null; do
+		[ "$attempt" -lt 6 ] || { logger -t xray-sub "Порт DNS 7874 ещё не готов"; break; }
+		sleep 1
+		attempt=$((attempt+1))
+	done
 	procd_open_instance
-	procd_set_param command /usr/bin/xray run -c /etc/xray-sub/config.json
+	procd_set_param command /usr/bin/xray run -c "$cfg"
+	procd_set_param file "$cfg"
 	# Мягкий лимит памяти для Xray: четверть ОЗУ роутера — сборщик мусора работает активнее, без пиков
 	MEMT=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
 	procd_set_param env XRAY_LOCATION_ASSET=/usr/share/xray-sub GOMEMLIMIT=$((MEMT / 4))MiB
@@ -2196,26 +2995,33 @@ grep -q 'xray-sub-update.sh' /etc/crontabs/root || \
 # Проверка обновлений скрипта — каждую ночь в 4:xx
 grep -q 'connecta-autoupdate' /etc/crontabs/root || \
   echo "$(awk 'BEGIN{srand(); print int(rand()*60)}') 4 * * * /usr/bin/connecta-autoupdate.sh >/dev/null 2>&1" >> /etc/crontabs/root
-# Защита «нет VPN — нет интернета»: раз в 5 минут проверяем, что правило на месте (если защита включена)
-grep -q 'connecta-ks' /etc/crontabs/root || \
+# Раз в 5 минут проверяем защиту и правила для устройств.
+grep -q 'connecta-ks.sh apply' /etc/crontabs/root || \
   echo "*/5 * * * * /usr/bin/connecta-ks.sh apply >/dev/null 2>&1" >> /etc/crontabs/root
+grep -q 'connecta-ks.sh sample' /etc/crontabs/root || \
+  echo "* * * * * /usr/bin/connecta-ks.sh sample >/dev/null 2>&1" >> /etc/crontabs/root
 /etc/init.d/cron enable 2>/dev/null || true
 /etc/init.d/cron restart 2>/dev/null || true
 
 # ---------- 8. Первый запуск ----------
 say "Загружаю подписку..."
 set +e
-/usr/bin/xray-sub-update.sh || die "Не удалось применить подписку и настройки. Причина указана выше."
+CONNECTA_INSTALL=1 /usr/bin/xray-sub-update.sh || die "Не удалось применить подписку и настройки. Причина указана выше."
 echo "$VERSION" > "$DIR/version"
-/usr/bin/connecta-ks.sh apply || say "Проверьте правила устройств и защиту: /usr/bin/connecta-ks.sh apply"
+/usr/bin/connecta-ks.sh apply || die "Не удалось применить правила защиты LAN"
 if [ -f "$DIR/plan-off" ]; then
   say "VPN не включён: $(cat "$DIR/plan-off"). Оформите тариф «Роутеры»: $PLAN_URL"
   say "Когда тариф появится, VPN включится сам при ближайшем обновлении подписки (connecta plan)."
   return 0
 fi
 /etc/init.d/clash enable 2>/dev/null
-/etc/init.d/clash start 2>/dev/null
-sleep 5
+if ! pidof clash >/dev/null 2>&1 && ! pidof mihomo >/dev/null 2>&1; then
+  /etc/init.d/clash start 2>/dev/null
+fi
+for n in 1 2 3 4 5; do
+  if pidof xray >/dev/null 2>&1 && { pidof clash >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1; }; then break; fi
+  sleep 1
+done
 if ! pidof clash >/dev/null 2>&1 && ! pidof mihomo >/dev/null 2>&1; then
   say "ВНИМАНИЕ: ядро Mihomo (SSClash) не запустилось. Причина:"
   /opt/clash/bin/clash -d /opt/clash -t 2>&1 | tail -8
@@ -2225,19 +3031,14 @@ fi
 # Снимаем ручные закрепления в автогруппах (замочки), если они остались с прошлых версий
 ( sleep 8; /usr/bin/connecta unlock >/dev/null 2>&1 ) &
 
-sleep 3
-IP=$(curl -s --max-time 10 -x socks5h://127.0.0.1:10808 https://ifconfig.me)
-if [ -n "$IP" ]; then
-  say "Всё работает. IP через VPN: $IP"
-else
-  say "Xray запущен, но проверка IP не прошла. Посмотрите: logread | grep xray"
-fi
+# Сравниваем все обычные профили, не делая вывод по одному IP.
+"$DIR/startcheck.sh" || say "Часть профилей не ответила. Повторить проверку: connecta check-start"
 LANIP=$(uci -q get network.lan.ipaddr | cut -d/ -f1)
 say "Панель управления: http://${LANIP:-IP-роутера}:9090/ui"
 say "Сайт без VPN: connecta add сайт.ru   (список: connecta list)"
 [ -f /usr/share/luci/menu.d/luci-app-connecta.json ] && say "Страница с кнопками: LuCI → Службы → Connecta (обновите страницу браузера: Ctrl+F5)"
 say "Все команды: connecta  (за границей: connecta abroad on, пароль на панель: connecta password, защита: connecta killswitch on)"
-say "Версия $VERSION, автообновление включено (connecta version)"
+/usr/bin/connecta version
 [ "$PLAN_CHECK" = 1 ] && say "Статус тарифа: connecta plan"
 return 0
 
