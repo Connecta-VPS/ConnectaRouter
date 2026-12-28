@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026122603
+VERSION=2026122801
 
 # Тариф «Роутеры»: 0 — проверка выключена (работает любая подписка), 1 — включена.
 # Включайте (и повышайте VERSION), когда тариф, бот и объявление для клиентов готовы.
@@ -36,6 +36,18 @@ main() {
 # (например, connecta update), продолжает читать прежний файл, а не обрывается на середине новой версии.
 put() { cat > "$1.new" && chmod +x "$1.new" && mv "$1.new" "$1"; }
 
+# Установщик, обновление и ручная смена режима не должны перезапускать
+# службы одновременно. Дочерние сценарии наследуют владельца операции.
+if [ -z "$CONNECTA_OWNER" ]; then
+  mkdir /tmp/connecta-service.lock 2>/dev/null || die "Connecta занята. Повторите позже."
+  trap 'rmdir /tmp/connecta-service.lock' EXIT
+  trap 'exit 1' INT TERM HUP
+  export CONNECTA_OWNER=$$
+fi
+if [ "$SUB_URL" != uninstall ] && nft list table inet connecta_pause >/dev/null 2>&1; then
+  die "Сначала завершите паузу в Connecta."
+fi
+
 # ---------- Удаление ----------
 if [ "$SUB_URL" = "uninstall" ]; then
   /usr/bin/connecta-ks.sh flush >/dev/null 2>&1 || true
@@ -44,6 +56,7 @@ if [ "$SUB_URL" = "uninstall" ]; then
   nft delete table inet connecta_guard 2>/dev/null || true
   nft delete table inet connecta_devices 2>/dev/null || true
   nft delete table inet connecta_routes 2>/dev/null || true
+  nft delete table inet connecta_pause 2>/dev/null || true
   nft delete table netdev connecta_stats 2>/dev/null || true
   nft delete table inet connecta_stats 2>/dev/null || true
   rm -f /tmp/connecta-stats.info /tmp/connecta-traffic/state /tmp/connecta-traffic/saved /tmp/connecta-traffic/error
@@ -55,7 +68,7 @@ if [ "$SUB_URL" = "uninstall" ]; then
   /etc/init.d/xray-sub disable 2>/dev/null || true
   rm -f /etc/init.d/xray-sub /etc/init.d/connecta-ks /usr/bin/xray-sub-update.sh /usr/bin/connecta /usr/bin/connecta-autoupdate.sh /usr/bin/connecta-ks.sh
   rm -rf /www/luci-static/resources/view/connecta /tmp/connecta-luci
-  rm -f /usr/bin/connecta-luci /usr/share/luci/menu.d/luci-app-connecta.json /usr/share/rpcd/acl.d/luci-app-connecta.json
+  rm -f /usr/bin/connecta-luci /usr/bin/connecta-power /usr/share/luci/menu.d/luci-app-connecta.json /usr/share/rpcd/acl.d/luci-app-connecta.json
   rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
   /etc/init.d/rpcd reload 2>/dev/null || true
   rm -rf "$DIR" /tmp/xray-sub /usr/share/xray-sub
@@ -517,6 +530,15 @@ EOSTART
 # ---------- 5. Скрипт обновления подписки ----------
 put /usr/bin/xray-sub-update.sh <<'EOS'
 #!/bin/sh
+if [ -z "$CONNECTA_OWNER" ]; then
+  mkdir /tmp/connecta-service.lock 2>/dev/null || { echo "Connecta занята."; exit 1; }
+  trap 'rmdir /tmp/connecta-service.lock' EXIT
+  trap 'exit 1' INT TERM HUP
+  export CONNECTA_OWNER=$$
+fi
+if nft list table inet connecta_pause >/dev/null 2>&1; then
+  echo "VPN на паузе. Обновление подписки отложено."; exit 1
+fi
 DIR=/etc/xray-sub
 . "$DIR/settings"
 CLASH_CONF=/opt/clash/config.yaml
@@ -1138,7 +1160,8 @@ sel() {  # sel «группа» «сервер» — выбрать сервер
   g=$(printf '%s' "$1" | jq -sRr @uri)
   api PUT "/proxies/$g" -H 'Content-Type: application/json' -d "$(jq -nc --arg n "$2" '{name:$n}')" >/dev/null
 }
-vpn_on() { [ ! -f /etc/xray-sub/plan-off ] && { pidof clash >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1; }; }
+paused() { nft list table inet connecta_pause >/dev/null 2>&1; }
+vpn_on() { ! paused && [ ! -f /etc/xray-sub/plan-off ] && { pidof clash >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1; }; }
 abroad_select() {
   vpn_on || return 0
   wait_api || { echo "Панель Mihomo пока не отвечает — выбор сервера сделайте позже: connecta abroad on"; return 0; }
@@ -1222,7 +1245,14 @@ check_profiles() {
     done
 }
 
+if paused; then
+  case "$1:$2" in
+    pause:|resume:|status:|version:|plan:|devices:*|countries:|wan:|password:|pass:|ui:|abroad:status|abroad:|ks:status|killswitch:status|ks:|killswitch:|:) ;;
+    *) echo "VPN на паузе. Для изменения настроек выполните connecta resume."; exit 1 ;;
+  esac
+fi
 case "$1" in
+  pause|resume) exec /usr/bin/connecta-ks.sh "$1" ;;
   wan)
     . /etc/xray-sub/wan.sh
     case "$2" in
@@ -1334,7 +1364,8 @@ case "$1" in
         touch "$CF/killswitch-off" || exit 1; rm -f "$CF/killswitch"; /usr/bin/connecta-ks.sh apply || exit 1
         echo "Дополнительная защита выключена. DNS, IPv6 и перехватываемые TCP/UDP остаются защищены. Прямой доступ — в режиме «Без VPN» для выбранного устройства." ;;
       ""|status)
-        if ! nft list table inet connecta_guard >/dev/null 2>&1; then echo "Правила защиты LAN не загружены. Проверьте /usr/bin/connecta-ks.sh apply"; exit 1
+        if paused; then echo "Ручная пауза. Все устройства выходят напрямую без защиты. Включить VPN: connecta resume"
+        elif ! nft list table inet connecta_guard >/dev/null 2>&1; then echo "Правила защиты LAN не загружены. Проверьте /usr/bin/connecta-ks.sh apply"; exit 1
         elif [ ! -f "$CF/killswitch" ]; then echo "Защита TCP/UDP, IPv6 и DNS действует. Для остальных протоколов: connecta killswitch on"
         elif nft list table inet connecta_ks >/dev/null 2>&1; then echo "Защита «нет VPN — нет интернета»: включена и действует."
         else echo "Защита включена, но сейчас не действует (правило не загружено): connecta killswitch on"; fi ;;
@@ -1393,6 +1424,8 @@ case "$1" in
     echo "Версия: $(cat /etc/xray-sub/version 2>/dev/null || echo неизвестна)"
     if [ -f /etc/connecta/no-autoupdate ]; then echo "Автообновление: выключено"; else echo "Автообновление: включено (каждую ночь)"; fi ;;
   *)
+    echo "connecta pause             — все устройства напрямую до включения или перезагрузки"
+    echo "connecta resume            — восстановить защиту и запустить VPN"
     echo "connecta add <сайт или IP> — сайт или адрес пойдёт без VPN"
     echo "connecta del <сайт>        — снова через VPN"
     echo "connecta list              — список исключений"
@@ -1916,6 +1949,8 @@ devices() (
 # не отменяет обычную фильтрацию в fw4. SSClash пропускает routing-mark 2
 # в CLASH_MARK до блокировки QUIC и установки метки TPROXY (priority -150).
 rules() {
+  echo 'add table inet connecta_pause'
+  echo 'delete table inet connecta_pause'
   echo 'add table inet connecta_guard'
   echo 'delete table inet connecta_guard'
   echo 'add table inet connecta_devices'
@@ -2056,9 +2091,107 @@ apply_rules() {
       done
     fi
   fi
-  rules | nft -f - || return 1
+  install_rules || return 1
   if [ -z "$macs" ] && dns_running; then /etc/init.d/connecta-dns stop; fi
   return 0
+}
+
+# Только pause создаёт эту таблицу. Маркер живёт в ядре ровно столько
+# же, сколько прямой режим. Состояние процессов не даёт разрешения на обход.
+install_rules() {
+  # Проверяем завершение генератора отдельно от транзакции nft.
+  (set -e; rules) > "$lock/rules" || return 1
+  grep -qx 'table inet connecta_guard {' "$lock/rules" && nft -f "$lock/rules"
+}
+paused() { nft list table inet connecta_pause >/dev/null 2>&1; }
+clash_up() { pidof clash >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1; }
+# procd видит процессы ещё во время чтения баз. Ждём DNS Mihomo (7874)
+# и первый локальный SOCKS из создаваемой конфигурации Xray (10808).
+listeners_ready() {
+  awk '$4=="0A" && $2=="0100007F:2A38" {socks=1}
+       $4=="0A" && $2 ~ /:1EC2$/ {dns=1}
+       END {exit !(socks && dns)}' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+uses_clash_dns() {
+  uci -q get 'dhcp.@dnsmasq[0].server' 2>/dev/null | grep -qF '127.0.0.1#7874'
+}
+protected() {
+  nft list chain inet connecta_guard no_bypass >/dev/null 2>&1 &&
+    { [ ! -f "$CF/killswitch" ] || nft list chain inet connecta_ks forward >/dev/null 2>&1; }
+}
+pause_all() {
+  # Остановка SSClash восстанавливает прежние параметры штатного dnsmasq.
+  # Повторный stop без резервной копии может сбросить их.
+  if clash_up || uses_clash_dns || [ -f /opt/clash/.dns_backup ] ||
+     nft list table inet clash >/dev/null 2>&1; then
+    /etc/init.d/clash stop >/dev/null 2>&1
+  fi
+  /etc/init.d/xray-sub stop >/dev/null 2>&1
+  local n=0
+  while clash_up || /etc/init.d/xray-sub running >/dev/null 2>&1 ||
+        ! /etc/init.d/dnsmasq running >/dev/null 2>&1; do
+    [ "$n" -lt 10 ] || { echo "Проверьте остановку служб и запуск dnsmasq."; return 1; }
+    sleep 1; n=$((n+1))
+  done
+  if uses_clash_dns || nft list table inet clash >/dev/null 2>&1; then
+    echo "SSClash не освободил DNS или перехват трафика."; return 1
+  fi
+  # Одна транзакция, без изменения fw4, маршрутов провайдера и настроек на диске.
+  nft -f - <<EOPAUSE || return 1
+add table inet connecta_devices
+delete table inet connecta_devices
+add table inet connecta_routes
+delete table inet connecta_routes
+add table inet connecta_guard
+delete table inet connecta_guard
+add table inet connecta_ks
+delete table inet connecta_ks
+add table inet connecta_pause
+delete table inet connecta_pause
+table inet connecta_pause {
+  chain direct {
+    type filter hook prerouting priority -151; policy accept;
+    iifname "$LAN" meta mark set 2
+  }
+}
+EOPAUSE
+  if dns_running; then /etc/init.d/connecta-dns stop >/dev/null 2>&1; fi
+  echo "VPN на паузе. Все устройства используют прямой доступ до включения VPN или перезагрузки роутера."
+}
+
+resume_all() {
+  # Сначала в одной транзакции закрываем прямой путь и снимаем паузу.
+  # Ошибка запуска после этого никогда не возвращает сеть в прямой режим.
+  if ! apply_rules "$LIST"; then
+    macs=''; routes=''
+    install_rules
+    echo "Не удалось восстановить правила устройств. Проверьте DNS и nftables."
+    return 1
+  fi
+  protected && ! paused || return 1
+  # Удаляем ранее ускоренные потоки в штатной таблице OpenWrt.
+  if nft list flowtable inet fw4 ft >/dev/null 2>&1; then
+    fw4 reload >/dev/null || { echo "Не удалось обновить ускоренные соединения fw4."; return 1; }
+    protected || return 1
+  fi
+  if [ -f /etc/xray-sub/plan-off ]; then
+    echo "Защита восстановлена. VPN отключён по тарифу. Проверьте подписку."; return 1
+  fi
+  if ! clash_up || ! nft list chain inet clash proxy >/dev/null 2>&1; then
+    /etc/init.d/clash start >/dev/null 2>&1 || return 1
+  fi
+  /etc/init.d/xray-sub start >/dev/null 2>&1 || return 1
+  local n=0
+  while [ "$n" -lt 30 ]; do
+    if clash_up && listeners_ready && /etc/init.d/xray-sub running >/dev/null 2>&1 &&
+       nft list chain inet clash proxy >/dev/null 2>&1 && protected; then
+      echo "Защита восстановлена. SSClash и Xray запущены. Сохранённые маршруты устройств применены."
+      return 0
+    fi
+    sleep 1; n=$((n+1))
+  done
+  echo "Не подтверждён запуск SSClash или Xray. Проверьте системный журнал."
+  return 1
 }
 
 case "$1" in
@@ -2070,15 +2203,38 @@ case "$1" in
     if [ "${#mac}" != 17 ] || [ "$mac" = 00:00:00:00:00:00 ] || ! printf '%s\n' "$mac" | grep -Eq "$MAC_RE"; then
       echo "Введите MAC устройства, например 02:11:22:33:44:55"; exit 1
     fi ;;
-  apply) ;;
+  apply|pause|resume) ;;
   *) exit 1 ;;
 esac
 
 lock=/tmp/connecta-net.lock
 mkdir "$lock" 2>/dev/null || { echo "Правила уже обновляются. Повторите через несколько секунд."; exit 1; }
 tmp="$LIST.new"
-trap 'rm -f "$tmp"; rmdir "$lock"' EXIT
+power_lock=''
+trap 'rm -f "$tmp" "$lock/rules"; rmdir "$lock"; if [ -n "$power_lock" ]; then rmdir "$power_lock"; fi' EXIT
 trap 'exit 1' INT TERM HUP
+case "$1" in
+  pause|resume)
+    mkdir /tmp/connecta-service.lock 2>/dev/null || { echo "Идёт обновление Connecta. Повторите позже."; exit 1; }
+    power_lock=/tmp/connecta-service.lock
+    if [ "$1" = pause ]; then
+      pause_all && exit 0
+    else
+      resume_all && exit 0
+    fi
+    if paused; then echo "Внимание! Прямой доступ остаётся включён. Повторите включение VPN."
+    elif protected; then echo "Защита LAN действует. Для запуска VPN повторите включение."
+    else echo "Защита не подтверждена. Проверьте nftables."; fi
+    exit 1 ;;
+esac
+if paused; then
+  if [ "$1" = apply ]; then
+    # Повторная проверка cron не должна отменять ручную паузу.
+    if clash_up || uses_clash_dns; then pause_all || exit 1; fi
+    exit 0
+  fi
+  echo "Сначала завершите паузу VPN."; exit 1
+fi
 if [ "$1" = rename ]; then
   case "$4" in ''|auto|phone|pc|tv|tablet|console|other) ;; *) echo "Неизвестный тип устройства."; exit 1 ;; esac
   umask 077
@@ -2102,7 +2258,7 @@ if [ "$1" = apply ]; then
   apply_rules "$LIST" && exit 0
   # При сбое отдельного DNS на старте защита остальных должна работать.
   if ! nft list table inet connecta_guard >/dev/null 2>&1 || { [ -f "$CF/killswitch" ] && ! nft list table inet connecta_ks >/dev/null 2>&1; }; then
-    macs=''; routes=''; rules | nft -f -
+    macs=''; routes=''; install_rules
   fi
   exit 1
 fi
@@ -2152,6 +2308,14 @@ EOF
 /etc/init.d/connecta-ks enable
 
 # ---------- 5b3. Страница «Connecta» в LuCI (Службы → Connecta): всё то же самое кнопками ----------
+put /usr/bin/connecta-power <<'EOPOWER'
+#!/bin/sh
+# Отдельный путь в ACL LuCI с правом записи.
+case "$1" in
+  pause|resume) CONNECTA_POWER=1 exec /usr/bin/connecta-luci run "$1" ;;
+  *) exit 1 ;;
+esac
+EOPOWER
 put /usr/bin/connecta-luci <<'EOL'
 #!/bin/sh
 # Вспомогательный скрипт страницы LuCI «Connecta». Вызывается только из LuCI (rpcd).
@@ -2171,13 +2335,17 @@ state() {
   ab=false; [ -f "$CF/abroad" ] && ab=true
   ks=false; [ -f "$CF/killswitch" ] && ks=true
   ksa=false; nft list table inet connecta_ks >/dev/null 2>&1 && nft list table inet connecta_guard >/dev/null 2>&1 && ksa=true
-  run=false; { pidof clash >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1; } && run=true
+  pause=false; nft list table inet connecta_pause >/dev/null 2>&1 && pause=true
+  guard=false; nft list chain inet connecta_guard no_bypass >/dev/null 2>&1 && guard=true
+  run=false
+  if [ "$pause" = false ] && { pidof clash >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1; } &&
+     /etc/init.d/xray-sub running >/dev/null 2>&1 && nft list chain inet clash proxy >/dev/null 2>&1; then run=true; fi
   off=false; [ -f /etc/xray-sub/plan-off ] && off=true
   jq -n --arg ver "$ver" --arg plan "$plan" --arg ui "$ui" --arg secret "$sec" --arg lan "$lan" \
     --argjson abroad "$ab" --argjson killswitch "$ks" --argjson ks_active "$ksa" \
-    --argjson running "$run" --argjson plan_off "$off" \
+    --argjson running "$run" --argjson plan_off "$off" --argjson paused "$pause" --argjson guarded "$guard" \
     '{version:$ver, plan:$plan, ui:$ui, secret:$secret, lan:$lan, abroad:$abroad, killswitch:$killswitch,
-      ks_active:$ks_active, running:$running, plan_off:$plan_off}'
+      ks_active:$ks_active, running:$running, plan_off:$plan_off, paused:$paused, guarded:$guarded}'
 }
 
 # Команда идёт, пока нет файла результата rc и жив процесс
@@ -2186,6 +2354,7 @@ is_running() { [ -f "$J/pid" ] && [ ! -f "$J/rc" ] && kill -0 "$(cat "$J/pid")" 
 run() {
   cmd="$1"; shift
   case "$cmd" in
+    pause|resume) [ "$CONNECTA_POWER" = 1 ] || { echo '{"started":false,"error":"permission"}'; exit 0; } ;;
     abroad|killswitch|password|ui|add|del|update|bypass|restore|country|rename) ;;
     apply) ;;
     *) echo '{"started":false,"error":"unknown command"}'; exit 0 ;;
@@ -2324,16 +2493,51 @@ function showResult(title, s) {
 /* Запустить команду connecta (или применение настроек) и показать результат */
 function runJob(title, args) {
 	ui.showModal(title, [ E('p', { 'class': 'spinning' }, 'Выполняется, подождите…') ]);
-	return fs.exec_direct(HELPER, [ 'run' ].concat(args), 'json').then(function(r) {
+	var power = args[0] === 'pause' || args[0] === 'resume';
+	return fs.exec_direct(power ? '/usr/bin/connecta-power' : HELPER, power ? args : [ 'run' ].concat(args), 'json').then(function(r) {
 		if (r && r.busy) throw new Error('Другая команда ещё выполняется. Подождите минуту.');
 		if (!r || !r.started) throw new Error('Команда не запустилась');
 		return waitJob();
 	}).then(function(s) {
+		if (power && s.rc === 0) return window.location.reload();
 		showResult(title, s);
 	}).catch(function(e) {
 		ui.hideModal();
-		ui.addNotification(null, E('p', {}, String((e && e.message) || e)), 'danger');
+		ui.addNotification(null, E('p', {}, String((e && e.message) || e) +
+			(power ? ' Обновите страницу, чтобы проверить режим сети.' : '')), 'danger');
 	});
+}
+
+function powerSection(st) {
+	var paused = st.paused;
+	var protectedLan = st.guarded && (!st.killswitch || st.ks_active);
+	var text = paused
+		? 'Все устройства выходят через провайдера. Защита отключена до включения VPN или перезагрузки роутера. Перед включением остановите торренты и раздачи.'
+		: !protectedLan ? 'Защита сети не подтверждена. Проверьте правила OpenWrt или восстановите защиту.'
+		: !st.running ? 'Защита действует. Устройства без исключений могут остаться без интернета до запуска VPN.'
+		: 'При сбое VPN защита продолжит действовать. Пауза разрешит прямой доступ для всей сети.';
+	var controls = [];
+	if (!paused) controls.push(btn('Приостановить VPN', 'cbi-button-neutral', function() {
+		ui.showModal('Приостановить VPN для всех устройств?', [
+			E('p', {}, 'Трафик и DNS пойдут через провайдера. Сайты увидят ваш обычный IP-адрес. Возможен краткий перерыв связи.'),
+			E('p', {}, 'Пауза закончится при включении VPN или перезагрузке роутера. Перед этим остановите загрузки и раздачи торрентов.'),
+			row([
+				btn('Отмена', '', function() { ui.hideModal(); }),
+				btn('Приостановить VPN', 'cbi-button-negative', function() {
+					return runJob('Пауза VPN', [ 'pause' ]);
+				})
+			])
+		]);
+	}));
+	if (paused || !st.running || !protectedLan) {
+		controls.push(btn(paused || protectedLan ? 'Включить VPN' : 'Восстановить защиту', 'cbi-button-action', function() {
+			return runJob('Включение VPN', [ 'resume' ]);
+		}));
+	}
+	return E('div', { 'style': 'border-left:4px solid ' + (paused ? '#d97706' : protectedLan ? '#24916a' : '#c93742') +
+		';padding:5px 12px;margin:12px 0 18px' }, [
+		row(controls), E('div', { 'class': 'cbi-section-descr' }, text)
+	]);
 }
 
 function uiNameFromUrl(u) {
@@ -2648,10 +2852,17 @@ return view.extend({
 			E('h2', {}, 'Connecta'),
 			E('p', {}, [
 				'Версия: ', E('b', {}, st.version || 'неизвестна'), ' · VPN: ',
-				st.running ? E('b', { 'style': 'color:green' }, 'работает') : E('b', { 'style': 'color:crimson' }, 'не запущен'),
+				st.paused ? E('b', { 'style': 'color:#b45309' }, 'на паузе · все устройства без VPN') :
+					st.running ? E('b', { 'style': 'color:green' }, 'службы запущены') : E('b', { 'style': 'color:crimson' }, 'не запущен'),
 				st.plan ? E('div', { 'style': 'margin-top:4px;color:#666' }, st.plan) : ''
 			])
 		];
+
+		head.push(powerSection(st));
+		if (st.paused) {
+			head.push(E('p', {}, 'Страны, исключения и параметры защиты сохранены. Настройки и обновления снова будут доступны после включения VPN.'));
+			return E('div', {}, head);
+		}
 
 		/* ---- Режим «где вы» ---- */
 		var modeSec = section('Где вы сейчас',
@@ -2666,7 +2877,7 @@ return view.extend({
 		/* ---- Kill switch ---- */
 		var ksText = !st.killswitch ? 'выключена' : (st.ks_active ? 'включена и действует' : 'включена, но правило не загружено');
 		var ksSec = section('Защита «нет VPN — нет интернета»',
-			'Базовая защита TCP/UDP, DNS и IPv6 работает постоянно. Этот переключатель блокирует прямую пересылку остальных протоколов. Для прямого доступа выберите режим «Без VPN» у нужного устройства.', [
+			'Вне ручной паузы действует базовая защита TCP/UDP, DNS и IPv6. Этот переключатель блокирует прямую пересылку остальных протоколов. Для прямого доступа одного устройства выберите «Без VPN».', [
 			row([
 				btn(st.killswitch ? 'Выключить защиту' : 'Включить защиту', st.killswitch ? '' : 'cbi-button-action', function() {
 					runJob('Защита «нет VPN — нет интернета»', [ 'killswitch', st.killswitch ? 'off' : 'on' ]);
@@ -2795,6 +3006,7 @@ EOM
 		},
 		"write": {
 			"file": {
+				"/usr/bin/connecta-power": [ "exec" ],
 				"/etc/connecta/groups.yaml": [ "write" ],
 				"/etc/connecta/rules.yaml": [ "write" ]
 			}
@@ -2822,6 +3034,13 @@ log() { logger -t connecta-update "$*"; echo "$*"; }
 # Разносим обновления роутеров по времени (до 30 минут), чтобы не все сразу
 [ "$1" = "now" ] || sleep "$(awk 'BEGIN{srand(); print int(rand()*1800)}')"
 
+mkdir /tmp/connecta-service.lock 2>/dev/null || { echo "Connecta занята."; exit 1; }
+trap 'rmdir /tmp/connecta-service.lock' EXIT
+trap 'exit 1' INT TERM HUP
+export CONNECTA_OWNER=$$
+if nft list table inet connecta_pause >/dev/null 2>&1; then
+  echo "VPN на паузе. Обновление отложено."; exit 1
+fi
 mkdir -p "$TMP"
 curl -fsSL --max-time 60 "$URL?t=$(date +%s)" -o "$TMP/install.sh" || { log "Не удалось скачать обновление"; exit 1; }
 REMOTE=$(sed -n 's/^VERSION=\([0-9][0-9]*\).*/\1/p' "$TMP/install.sh" | head -1)
@@ -2838,7 +3057,7 @@ sh -n "$TMP/install.sh" || { log "Файл обновления $REMOTE повр
 log "Обновляю: $LOCAL -> $REMOTE"
 tar -czf "$TMP/backup.tgz" /etc/xray-sub /usr/bin/xray-sub-update.sh /usr/bin/connecta \
   /usr/bin/connecta-autoupdate.sh /usr/bin/connecta-ks.sh /etc/init.d/xray-sub /etc/init.d/connecta-ks /etc/init.d/connecta-dns \
-  /usr/bin/connecta-luci /www/luci-static/resources/view/connecta/main.js /opt/clash/config.yaml /etc/crontabs/root 2>/dev/null
+  /usr/bin/connecta-luci /usr/bin/connecta-power /www/luci-static/resources/view/connecta/main.js /opt/clash/config.yaml /etc/crontabs/root 2>/dev/null
 
 ok=0
 if sh "$TMP/install.sh" "$SUB_URL" > "$TMP/install.log" 2>&1; then
@@ -2939,6 +3158,7 @@ service_triggers() {
 start_service() {
 	[ -f /etc/xray-sub/config.json ] || return 0
 	[ -f /etc/xray-sub/plan-off ] && return 0
+	nft list table inet connecta_pause >/dev/null 2>&1 && return 0
 	local net dev tmp cfg=/etc/xray-sub/config.json
 	net=$(wan_network)
 	dev=$(wan_device "$net") || dev=""
