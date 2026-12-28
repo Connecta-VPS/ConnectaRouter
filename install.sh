@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026122801
+VERSION=2026122802
 
 # Тариф «Роутеры»: 0 — проверка выключена (работает любая подписка), 1 — включена.
 # Включайте (и повышайте VERSION), когда тариф, бот и объявление для клиентов готовы.
@@ -38,43 +38,150 @@ put() { cat > "$1.new" && chmod +x "$1.new" && mv "$1.new" "$1"; }
 
 # Установщик, обновление и ручная смена режима не должны перезапускать
 # службы одновременно. Дочерние сценарии наследуют владельца операции.
+# Скрипт отката общий для ошибки, прерванной загрузки и явного удаления.
+FIRST=0
+OWN_LOCK=0
 if [ -z "$CONNECTA_OWNER" ]; then
   mkdir /tmp/connecta-service.lock 2>/dev/null || die "Connecta занята. Повторите позже."
-  trap 'rmdir /tmp/connecta-service.lock' EXIT
-  trap 'exit 1' INT TERM HUP
   export CONNECTA_OWNER=$$
+  OWN_LOCK=1
 fi
+UNDO=/tmp/connecta-service.lock/undo.sh
+finish_install() {
+  local rc=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  if [ "$FIRST" = 1 ] && [ -f "$DIR/first.pending" ] && [ ! -e "$DIR/version" ]; then
+    sh "$UNDO" abort || echo "Откат не завершён. Повторите uninstall." >&2
+    rc=1
+  fi
+  rm -f "$UNDO" "$UNDO.new"
+  if [ "$OWN_LOCK" = 1 ]; then rmdir /tmp/connecta-service.lock; fi
+  exit "$rc"
+}
+trap finish_install EXIT
+trap 'exit 1' INT TERM HUP
 if [ "$SUB_URL" != uninstall ] && nft list table inet connecta_pause >/dev/null 2>&1; then
   die "Сначала завершите паузу в Connecta."
 fi
-
-# ---------- Удаление ----------
-if [ "$SUB_URL" = "uninstall" ]; then
-  /usr/bin/connecta-ks.sh flush >/dev/null 2>&1 || true
-  # Аварийный выключатель интернета снимаем первым, чтобы устройства не остались без сети
-  nft delete table inet connecta_ks 2>/dev/null || true
-  nft delete table inet connecta_guard 2>/dev/null || true
-  nft delete table inet connecta_devices 2>/dev/null || true
-  nft delete table inet connecta_routes 2>/dev/null || true
-  nft delete table inet connecta_pause 2>/dev/null || true
-  nft delete table netdev connecta_stats 2>/dev/null || true
-  nft delete table inet connecta_stats 2>/dev/null || true
-  rm -f /tmp/connecta-stats.info /tmp/connecta-traffic/state /tmp/connecta-traffic/saved /tmp/connecta-traffic/error
-  /etc/init.d/connecta-dns stop 2>/dev/null || true
-  rm -f /etc/init.d/connecta-dns
-  /etc/init.d/connecta-ks disable 2>/dev/null || true
-  /etc/init.d/xray-sub stop 2>/dev/null || true
-  rm -f /var/run/connecta-xray.json
-  /etc/init.d/xray-sub disable 2>/dev/null || true
-  rm -f /etc/init.d/xray-sub /etc/init.d/connecta-ks /usr/bin/xray-sub-update.sh /usr/bin/connecta /usr/bin/connecta-autoupdate.sh /usr/bin/connecta-ks.sh
-  rm -rf /www/luci-static/resources/view/connecta /tmp/connecta-luci
-  rm -f /usr/bin/connecta-luci /usr/bin/connecta-power /usr/share/luci/menu.d/luci-app-connecta.json /usr/share/rpcd/acl.d/luci-app-connecta.json
-  rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
-  /etc/init.d/rpcd reload 2>/dev/null || true
-  rm -rf "$DIR" /tmp/xray-sub /usr/share/xray-sub
-  sed -i '/xray-sub-update.sh/d; /connecta-autoupdate/d; /connecta-ks/d' /etc/crontabs/root 2>/dev/null || true
-  /etc/init.d/cron restart 2>/dev/null || true
-  say "Xray-подписка удалена. SSClash оставлен, его можно удалить из LuCI."
+put "$UNDO" <<'EOUNDO'
+#!/bin/sh
+# Только явное удаление или незавершённая ПЕРВАЯ установка.
+# Никогда не вызывается при отказе VPN, проверке подписки или обновлении.
+D=/etc/xray-sub
+B=$D/before
+C=/opt/clash
+S=/etc/init.d/clash
+DNS='dhcp.@dnsmasq[0]'
+say() { echo ">>> $*"; }
+case "$1" in
+  abort) [ -f "$D/first.pending" ] && [ ! -e "$D/version" ] || exit 1 ;;
+  uninstall) ;;
+  *) exit 1 ;;
+esac
+ours() {
+  grep -q '^# connecta-countries ' "$C/config.yaml" 2>/dev/null ||
+    grep -q '^# Сайты без VPN:.*connecta add' "$C/config.yaml" 2>/dev/null
+}
+managed=0
+# Не трогаем чужой SSClash, в том числе заменённый вручную после установки.
+if ours || { [ ! -s "$C/config.yaml" ] && [ -f "$D/clash-template.yaml" ] && [ ! -f "$D/first.pending" ]; } ||
+   { [ -f "$B/touched" ] && { [ ! -s "$C/config.yaml" ] || [ -f "$D/first.pending" ]; }; }; then
+  managed=1
+fi
+uses_dns() {
+  for server in $(uci -q get "$DNS.server"); do
+    [ "$server" != '127.0.0.1#7874' ] || return 0
+  done
+  return 1
+}
+restore_option() {
+  local value
+  [ -f "$B/$1" ] || return 0
+  value=$(cat "$B/$1") || return 1
+  if [ -n "$value" ]; then
+    uci -q set "$DNS.$1=$value"
+  elif uci -q get "$DNS.$1" >/dev/null; then
+    uci -q delete "$DNS.$1"
+  fi
+}
+restore_dns() {
+  if uses_dns; then
+    uci -q del_list "$DNS.server=127.0.0.1#7874" || return 1
+    # Для старых версий без снимка и утраченного .dns_backup.
+    if [ ! -f "$B/noresolv" ] && [ "$(uci -q get "$DNS.noresolv")" = 1 ]; then
+      uci -q delete "$DNS.noresolv" || return 1
+    fi
+  fi
+  restore_option noresolv && restore_option cachesize && uci -q commit dhcp || return 1
+  ! uses_dns && /etc/init.d/dnsmasq restart >/dev/null 2>&1 || return 1
+  /etc/init.d/dnsmasq running >/dev/null 2>&1 || { sleep 2; /etc/init.d/dnsmasq running >/dev/null 2>&1; }
+}
+failed=0
+if [ "$managed" = 1 ]; then
+  if [ -x "$S" ]; then
+    "$S" disable >/dev/null 2>&1
+    "$S" enabled >/dev/null 2>&1 && failed=1
+  fi
+  if uses_dns || [ -e "$C/.dns_backup" ] || nft list table inet clash >/dev/null 2>&1 ||
+     "$S" running >/dev/null 2>&1 || pidof clash >/dev/null || pidof mihomo >/dev/null; then
+    "$S" stop >/dev/null 2>&1
+    n=0
+    while "$S" running >/dev/null 2>&1 || pidof clash >/dev/null || pidof mihomo >/dev/null; do
+      if [ "$n" -ge 8 ]; then failed=1; break; fi
+      sleep 1; n=$((n+1))
+    done
+    if nft list table inet clash >/dev/null 2>&1; then
+      "$C/bin/clash-rules" stop >/dev/null 2>&1
+    fi
+    if nft list table inet clash >/dev/null 2>&1; then failed=1; fi
+    restore_dns || failed=1
+  fi
+fi
+# Сначала исключаем повторное включение защиты по cron и при загрузке.
+if [ -f /etc/crontabs/root ] && grep -Eq 'xray-sub-update.sh|connecta-(guard|autoupdate|ks)' /etc/crontabs/root; then
+  sed -i '/xray-sub-update.sh/d; /connecta-autoupdate/d; /connecta-ks/d; /connecta-guard/d' /etc/crontabs/root || failed=1
+  /etc/init.d/cron restart >/dev/null 2>&1
+fi
+/etc/init.d/connecta-ks disable >/dev/null 2>&1
+/etc/init.d/xray-sub disable >/dev/null 2>&1
+/etc/init.d/xray-sub stop >/dev/null 2>&1
+/etc/init.d/connecta-dns stop >/dev/null 2>&1
+/usr/bin/connecta-ks.sh flush >/dev/null 2>&1
+for table in connecta_ks connecta_guard connecta_devices connecta_routes connecta_pause connecta_stats; do
+  nft delete table inet "$table" 2>/dev/null
+  if nft list table inet "$table" >/dev/null 2>&1; then failed=1; fi
+done
+nft delete table netdev connecta_stats 2>/dev/null
+if [ "$failed" != 0 ]; then
+  echo "Не удалось полностью убрать перехват или восстановить DNS. Сохранены копии в $D. Проверьте службы и повторите uninstall." >&2
+  exit 1
+fi
+if [ "$managed" = 1 ]; then
+  if [ -f "$B/config.yaml" ]; then
+    cp -p "$B/config.yaml" "$C/config.yaml.new" && mv "$C/config.yaml.new" "$C/config.yaml" || exit 1
+  elif ours; then
+    rm -f "$C/config.yaml" || exit 1
+  fi
+  if [ -f "$B/enabled" ]; then "$S" enable || exit 1; fi
+fi
+[ ! -f "$B/created-ks" ] || rm -f /etc/connecta/killswitch
+rm -f /tmp/connecta-stats.info /tmp/connecta-traffic/state /tmp/connecta-traffic/saved /tmp/connecta-traffic/error
+rm -f /etc/init.d/connecta-dns /var/run/connecta-xray.json /usr/bin/connecta-guard.sh
+rm -f /etc/init.d/xray-sub /etc/init.d/connecta-ks /usr/bin/xray-sub-update.sh /usr/bin/connecta /usr/bin/connecta-autoupdate.sh /usr/bin/connecta-ks.sh
+rm -rf /www/luci-static/resources/view/connecta /tmp/connecta-luci
+rm -f /usr/bin/connecta-luci /usr/bin/connecta-power /usr/share/luci/menu.d/luci-app-connecta.json /usr/share/rpcd/acl.d/luci-app-connecta.json
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null
+/etc/init.d/rpcd reload >/dev/null 2>&1
+rm -rf "$D" /tmp/xray-sub /usr/share/xray-sub
+if [ "$1" = abort ]; then
+  say "Первая установка отменена. Правила Connecta сняты."
+else
+  say "Connecta удалена. Пакеты и личные настройки /etc/connecta сохранены."
+fi
+EOUNDO
+if [ "$SUB_URL" = uninstall ]; then
+  sh "$UNDO" uninstall
   exit 0
 fi
 
@@ -87,6 +194,34 @@ case "$SUB_URL" in
   http://*|https://*) ;;
   *) die "Укажите ссылку подписки: sh -s -- 'https://...'" ;;
 esac
+
+# Ни отсутствие процесса, ни пустой ответ сервера не означают новую установку.
+# Если состояние неполное, лучше остановиться, чем случайно снять прежнюю защиту.
+if [ ! -e "$DIR/version" ] && [ ! -e "$DIR/settings" ] && [ ! -e "$DIR/config.json" ] &&
+   [ ! -e /etc/init.d/connecta-ks ] && [ ! -e /etc/init.d/xray-sub ] &&
+   [ ! -e /usr/bin/connecta-ks.sh ] && [ ! -e /usr/bin/xray-sub-update.sh ]; then
+  tables=$(nft list tables) || die "Для Connecta нужен работающий nftables."
+  if echo "$tables" | grep -Eq '^table [^ ]+ connecta_'; then
+    die "Обнаружена прежняя защита Connecta. Сначала проверьте состояние установки."
+  fi
+  if grep -Eq 'xray-sub-update.sh|connecta-(ks|guard|autoupdate)' /etc/crontabs/root 2>/dev/null ||
+     grep -q '^# connecta-countries ' "$CLASH_DIR/config.yaml" 2>/dev/null; then
+    die "Остались файлы прежней установки. Проверьте конфигурацию перед повторной установкой."
+  fi
+  if pidof xray >/dev/null || /etc/init.d/xray enabled >/dev/null 2>&1 ||
+     pidof clash >/dev/null || pidof mihomo >/dev/null || /etc/init.d/clash running >/dev/null 2>&1 ||
+     [ -e "$CLASH_DIR/.dns_backup" ] || nft list table inet clash >/dev/null 2>&1 ||
+     uci -q get 'dhcp.@dnsmasq[0].server' | grep -qF '127.0.0.1#7874'; then
+    die "Уже используется отдельный Xray или SSClash. Существующую схему не меняю."
+  fi
+  uci -q get 'dhcp.@dnsmasq[0]' >/dev/null && /etc/init.d/dnsmasq running >/dev/null 2>&1 ||
+    die "Нужен работающий dnsmasq OpenWrt. Настройки не изменены."
+  FIRST=1
+elif [ -e "$DIR/first.pending" ] && [ ! -e "$DIR/version" ]; then
+  die "Первая установка прервалась. Завершите откат через uninstall."
+elif [ ! -s "$DIR/version" ] && ! nft list table inet connecta_guard >/dev/null 2>&1; then
+  die "Обнаружена неполная установка. Проверьте прежнюю конфигурацию или выполните uninstall."
+fi
 
 # ---------- 1. Пакеты ----------
 # Запуск менеджера пакетов: stdin закрыт, при ошибке показываем её текст
@@ -150,25 +285,28 @@ if [ "$PLAN_CHECK" = 1 ] && [ "$OLD_SUB" != "$SUB_URL" ]; then
   rm -f "$DIR/plan" "$DIR/plan-off"
 fi
 
-# ---------- 2. SSClash ----------
-if [ ! -x /etc/init.d/clash ] || [ ! -x /opt/clash/bin/clash ]; then
-  say "Устанавливаю SSClash и ядро Mihomo..."
-  curl -fsSL --retry 3 -o /tmp/install-ssclash.sh \
-    https://raw.githubusercontent.com/zerolabnet/SSClash/main/install-ssclash.sh \
-    || die "Не удалось скачать установщик SSClash (нет доступа к GitHub?)"
-  ash /tmp/install-ssclash.sh </dev/null || true
-  rm -f /tmp/install-ssclash.sh
-  [ -x /etc/init.d/clash ] || die "SSClash не установился. Смотрите вывод выше."
-  [ -x /opt/clash/bin/clash ] || die "Ядро Mihomo (/opt/clash/bin/clash) не скачалось. Смотрите вывод выше."
-else
-  say "SSClash и ядро Mihomo уже установлены"
+if [ "$FIRST" = 1 ]; then
+  # Больше не меняем снимок при обновлении или смене подписки.
+  B=$DIR/before
+  mkdir -p "$DIR"
+  mkdir -m 700 "$B"
+  printf '%s\n' "$VERSION" > "$DIR/first.pending"
+  if [ -f "$CLASH_DIR/config.yaml" ]; then cp -p "$CLASH_DIR/config.yaml" "$B/config.yaml"; fi
+  if /etc/init.d/clash enabled >/dev/null 2>&1; then touch "$B/enabled"; fi
+  for opt in noresolv cachesize; do
+    value=$(uci -q get "dhcp.@dnsmasq[0].$opt" || true)
+    printf '%s\n' "$value" > "$B/$opt"
+  done
+  if [ ! -e /etc/connecta/killswitch ] && [ ! -e /etc/connecta/killswitch-off ]; then touch "$B/created-ks"; fi
 fi
 
 # ---------- 3. Настройки ----------
 mkdir -p "$DIR" /etc/connecta
+put "$DIR/uninstall.sh" < "$UNDO"
 MAC=$(cat /sys/class/net/br-lan/address 2>/dev/null || cat /sys/class/net/eth0/address 2>/dev/null || echo unknown)
 HWID="openwrt-$(echo "$MAC" | md5sum | cut -c1-16)"
-cat > "$DIR/settings" <<EOF
+(umask 077; : > "$DIR/settings.new")
+cat > "$DIR/settings.new" <<EOF
 SUB_URL='$SUB_URL'
 HWID='$HWID'
 BASE_PORT=10808
@@ -176,6 +314,7 @@ MARK=2
 PLAN_CHECK='$PLAN_CHECK'
 PLAN_URL='$PLAN_URL'
 EOF
+chmod 600 "$DIR/settings.new" && mv "$DIR/settings.new" "$DIR/settings" || die "Не удалось записать настройки."
 say "HWID роутера: $HWID"
 
 # ---------- 4. Шаблон конфига SSClash ----------
@@ -458,8 +597,11 @@ trap 'rm -f "$w/ports" "$w"/round.* "$w"/failed.* "$w"/part.*; rmdir "$w" 2>/dev
 trap 'exit 1' HUP TERM INT
 # Порт берём из уже применённого списка Mihomo. Пропущенные при сборке
 # профили не сдвигают нумерацию. В отчёт не попадают имена и адреса.
-awk -F 'port: ' '
-function normal(s){ return !(index(s,"БС") || index(s,"бс") || index(s,"Бс")) }
+check_yaml=/opt/clash/config.yaml
+first=0
+if [ "$1" = first ]; then first=1; check_yaml=$2; fi
+awk -v first="$first" -F 'port: ' '
+function normal(s){ return !((first && index(s,"Россия")) || index(s,"БС") || index(s,"бс") || index(s,"Бс")) }
 function emit(p){ if (p>=10808 && p<65536 && !seen[p]++) print p }
 # Поддержка сохранённого YAML предыдущей версии.
 /^  - \{name: .*type: socks5, server: 127\.0\.0\.1, port: [0-9]+, udp: true\}$/ {
@@ -473,7 +615,7 @@ stage==1 && /^    type: socks5$/ {stage=2; next}
 stage==2 && /^    server: 127\.0\.0\.1$/ {stage=3; next}
 stage==3 && /^    port: [0-9]+$/ {p=$NF+0; stage=4; next}
 stage==4 && /^    udp: true$/ {emit(p)}
-{stage=0}' /opt/clash/config.yaml > "$w/ports" || exit 1
+{stage=0}' "$check_yaml" > "$w/ports" || exit 1
 total=$(wc -l < "$w/ports")
 [ "$total" -gt 0 ] || { echo "Нет обычных профилей для проверки."; exit 2; }
 clock() { cut -d. -f1 /proc/uptime; }
@@ -486,6 +628,7 @@ ready() {
        END {for (p in wanted) exit 1}' "$w/ports" /proc/net/tcp
 }
 while ! ready; do
+  if [ "$first" = 1 ] && [ -n "$3" ]; then kill -0 "$3" 2>/dev/null || exit 3; fi
   if [ $(( $(clock) - begin )) -ge 20 ]; then
     echo "READY timeout elapsed=$(( $(clock) - begin ))s"
     exit 3
@@ -524,7 +667,7 @@ if [ -s "$w/failed.first" ] && [ $(( $(clock) - start )) -lt 19 ]; then
   run_round retry "$w/failed.first" || exit 1
 fi
 echo "Обычные профили при запуске: HTTP 204 — $passed из $total. Ускорение БС проверяется отдельно."
-[ "$passed" -eq "$total" ]
+if [ "$first" = 1 ]; then [ "$passed" -gt 0 ]; else [ "$passed" -eq "$total" ]; fi
 EOSTART
 
 # ---------- 5. Скрипт обновления подписки ----------
@@ -543,7 +686,7 @@ DIR=/etc/xray-sub
 . "$DIR/settings"
 CLASH_CONF=/opt/clash/config.yaml
 TMP_DIR=/tmp/xray-sub
-mkdir -p "$TMP_DIR"
+mkdir -p "$TMP_DIR" && chmod 700 "$TMP_DIR" || exit 1
 
 log() { logger -t xray-sub "$*"; echo "$*"; }
 PLAN_CHECK=${PLAN_CHECK:-0}
@@ -557,6 +700,7 @@ ps_get() { sed -n "s/^$1=//p" "$PLAN_STATE" 2>/dev/null | head -1; }
 ps_set() { touch "$PLAN_STATE"; sed -i "/^$1=/d" "$PLAN_STATE"; echo "$1=$2" >> "$PLAN_STATE"; }
 ps_del() { sed -i "/^$1=/d" "$PLAN_STATE" 2>/dev/null; return 0; }
 plan_off() {  # $1 — причина
+  if [ "$CONNECTA_INSTALL" = probe ]; then log "$1"; exit 1; fi
   if [ ! -f "$PLAN_OFF" ]; then
     /usr/bin/connecta-ks.sh apply || { log "Не удалось загрузить защиту LAN перед остановкой VPN"; exit 1; }
     echo "$1" > "$PLAN_OFF"
@@ -627,6 +771,13 @@ fetch() {
 
 is_json() { jq -e 'type == "array" or type == "object"' "$TMP_DIR/raw" >/dev/null 2>&1; }
 
+# Вторая фаза первой установки использует ровно проверенный JSON.
+# Обе фазы выполняются под одной блокировкой установщика.
+if [ "$CONNECTA_INSTALL" = first ]; then
+  [ -f "$DIR/first.pending" ] && [ ! -e "$DIR/version" ] &&
+    [ -s "$TMP_DIR/config.json" ] && [ -s "$TMP_DIR/proxies.yaml" ] || exit 1
+  CONNECTA_INSTALL=1
+else
 GOT=1
 if ! { fetch "$SUB_URL" && is_json; }; then
   if ! { fetch "${SUB_URL%/}/v2ray-json" && is_json; }; then GOT=0; fi
@@ -868,18 +1019,19 @@ xray_upgrade() {
   "$N/xray" run -test -c "$TMP_DIR/config.json" >"$TMP_DIR/test-new.log" 2>&1 \
     || { log "Новая версия Xray тоже не приняла конфиг. Подробности: $TMP_DIR/test-new.log"; rm -rf "$N"; return 1; }
   XB=$(command -v xray)
-  NEW=$(du -k "$N/xray" | cut -f1); OLD=$(du -k "$XB" | cut -f1)
+  NEW=$(du -k "$N/xray" | cut -f1)
   AV=$(df -k "$(dirname "$XB")" | awk 'NR==2 {print $4}')
-  [ $((AV + OLD)) -gt $((NEW + 512)) ] \
+  [ "$AV" -gt $((NEW + 512)) ] \
     || { log "Не хватает места во флеш-памяти для новой версии Xray (нужно ~$((NEW/1024)) МБ)"; rm -rf "$N"; return 1; }
-  rm -f "$XB" && cp "$N/xray" "$XB" && chmod +x "$XB"
+  cp "$N/xray" "$XB.new" && chmod +x "$XB.new" && mv "$XB.new" "$XB" ||
+    { rm -f "$XB.new"; rm -rf "$N"; log "Не удалось сохранить Xray. Прежнее ядро оставлено."; return 1; }
   rm -rf "$N"
   log "Xray обновлён до $(xray version 2>/dev/null | head -1 | awk '{print $2}') — серверы Hysteria работают"
 }
 
 build_xray 0
 if ! xray run -test -c "$TMP_DIR/config.json" >"$TMP_DIR/test.log" 2>&1; then
-  if grep -qi hysteria "$TMP_DIR/test.log" && xray_upgrade; then
+  if grep -qi hysteria "$TMP_DIR/test.log" && [ "$CONNECTA_INSTALL" != probe ] && xray_upgrade; then
     :   # конфиг с Hysteria уже собран и проверен новой версией Xray
   elif grep -qi hysteria "$TMP_DIR/test.log"; then
     # Обновить Xray не удалось — собираем балансеры из остальных серверов
@@ -907,6 +1059,9 @@ jq -r --argjson port "$BASE_PORT" --slurpfile xray "$TMP_DIR/config.json" '
   | "  - name: \($name)\n    type: socks5\n    server: 127.0.0.1\n    port: \($port + .key)\n    udp: true"' \
   "$TMP_DIR/raw" > "$TMP_DIR/proxies.yaml" || exit 1
 [ -s "$TMP_DIR/proxies.yaml" ] || { log "Нет пригодных VPN-выходов. Оставляю прежнюю конфигурацию."; exit 1; }
+
+if [ "$CONNECTA_INSTALL" = probe ]; then exit 0; fi
+fi
 
 # Именованные профили основной подписки. Отдельный вход Mihomo на страну
 # позволяет выбирать её по MAC до проксирования, без закрепления IP в DHCP.
@@ -1106,13 +1261,17 @@ if [ "$PLAN_WAS_OFF" = 1 ] && [ ! -f "$PLAN_OFF" ]; then
   restart_clash=1; restart_xray=1
 fi
 if [ "$restart_clash" = 1 ]; then
-  /etc/init.d/clash restart 2>/dev/null || { log "Ошибка запуска SSClash"; exit 1; }
+  action=restart
+  # stop на ещё не запускавшемся SSClash стирает параметры dnsmasq без .dns_backup.
+  if [ -f "$DIR/first.pending" ] && [ ! -f /opt/clash/.dns_backup ] &&
+     ! pidof clash >/dev/null && ! pidof mihomo >/dev/null; then action=start; fi
+  /etc/init.d/clash "$action" 2>/dev/null || { log "Ошибка запуска SSClash"; exit 1; }
   log "SSClash: список серверов обновлён"
 elif [ "$CONNECTA_INSTALL" = 1 ] && ! pidof clash >/dev/null && ! pidof mihomo >/dev/null; then
   /etc/init.d/clash start || { log "Ошибка запуска SSClash"; exit 1; }
 fi
 if [ "$restart_xray" = 1 ] || [ "$CONNECTA_INSTALL" = 1 ]; then
-  /etc/init.d/xray-sub enable
+  /etc/init.d/xray-sub enable || exit 1
   /etc/init.d/xray-sub restart 2>/dev/null || { log "Не удалось перезапустить Xray"; exit 1; }
   log "Xray: профиль и WAN применены"
 fi
@@ -1252,6 +1411,12 @@ if paused; then
   esac
 fi
 case "$1" in
+  uninstall)
+    mkdir /tmp/connecta-service.lock 2>/dev/null || { echo "Connecta занята. Повторите позже."; exit 1; }
+    trap 'rmdir /tmp/connecta-service.lock' EXIT
+    trap 'exit 1' INT TERM HUP
+    sh /etc/xray-sub/uninstall.sh uninstall
+    exit $? ;;
   pause|resume) exec /usr/bin/connecta-ks.sh "$1" ;;
   wan)
     . /etc/xray-sub/wan.sh
@@ -1441,6 +1606,7 @@ case "$1" in
     echo "connecta sub2 <ссылка>     — подключить вторую подписку (другого провайдера)"
     echo "connecta sub2 off          — отключить вторую подписку"
     echo "connecta update            — обновить скрипт с GitHub прямо сейчас"
+    echo "connecta uninstall         — удалить Connecta без подключения к GitHub"
     echo "connecta autoupdate on|off — включить/выключить автообновление"
     echo "connecta unlock            — снять ручное закрепление (замочек) в автогруппах"
     echo "connecta plan              — статус тарифа «Роутеры»"
@@ -2302,10 +2468,19 @@ put /etc/init.d/connecta-ks <<'EOF'
 #!/bin/sh /etc/rc.common
 START=18
 STOP=10
+boot() {
+  # Только для оборванного первичного переключения. После атомарной
+  # фиксации версии этот путь недоступен даже при отказе обеих служб.
+  if [ -f /etc/xray-sub/first.pending ] && [ ! -e /etc/xray-sub/version ]; then
+    sh /etc/xray-sub/uninstall.sh abort
+    return $?
+  fi
+  start
+}
 start() { /usr/bin/connecta-ks.sh apply; }
 stop() { /usr/bin/connecta-ks.sh flush; }
 EOF
-/etc/init.d/connecta-ks enable
+if [ "$FIRST" = 0 ]; then /etc/init.d/connecta-ks enable; fi
 
 # ---------- 5b3. Страница «Connecta» в LuCI (Службы → Connecta): всё то же самое кнопками ----------
 put /usr/bin/connecta-power <<'EOPOWER'
@@ -3072,7 +3247,7 @@ if sh "$TMP/install.sh" "$SUB_URL" > "$TMP/install.log" 2>&1; then
       n=$((n+1))
       code=000
       for port in 10808 10809 10810 10811 10812; do
-        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 -x socks5h://127.0.0.1:$port https://www.gstatic.com/generate_204)
+        code=$(curl -q -s --noproxy '' -o /dev/null -w '%{http_code}' --max-time 8 -x socks5h://127.0.0.1:$port https://www.gstatic.com/generate_204)
         [ "$code" = 204 ] && break
       done
       if pidof clash >/dev/null || pidof mihomo >/dev/null || /etc/init.d/clash running 2>/dev/null; then run=да; else run=нет; fi
@@ -3204,8 +3379,118 @@ start_service() {
 }
 EOF
 chmod +x /etc/init.d/xray-sub
-/etc/init.d/xray-sub enable
+if [ "$FIRST" = 0 ]; then /etc/init.d/xray-sub enable; fi
 
+# Одни и те же профили до и после активации. До переключения DNS на Mihomo
+# только временный Xray разрешает имена серверов через текущий DNS роутера.
+probe_vpn() (
+  set -e
+  umask 077
+  . "$DIR/wan.sh"
+  dev=$(wan_device "$(wan_network)") || die "Не найден активный WAN. Проверьте сеть провайдера."
+  t=/tmp/xray-sub
+  work=$(mktemp -d /tmp/connecta-probe.XXXXXX)
+  pid=
+  cleanup_probe() {
+    if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+    rm -rf "$work"
+  }
+  trap cleanup_probe EXIT
+  trap 'exit 1' HUP TERM INT
+  export XRAY_LOCATION_ASSET=/usr/share/xray-sub
+  wan_config "$dev" "$t/config.json" > "$work/wan.json"
+  /usr/bin/xray run -test -c "$work/wan.json" > "$work/test.log" 2>&1 ||
+    die "Ядро Xray не приняло настройки выбранного WAN."
+  # Даже при наличии исключения DIRECT успешная проверка возможна только через VPN.
+  jq -e '
+    .dns={servers:["localhost"],queryStrategy:"UseIPv4"}
+    | .outbounds |= map(if .protocol=="freedom" then {tag,protocol:"blackhole"} else . end)
+    | select((.inbounds|length)>0 and all(.inbounds[]; .listen=="127.0.0.1" and .protocol=="socks"))
+  ' "$work/wan.json" > "$work/config.json"
+  jq -r '.inbounds[].port' "$work/config.json" > "$work/ports"
+  awk 'NR==FNR {p[sprintf("%04X",$1)]=1;next}
+       $4=="0A" {split($2,a,":"); if(a[2] in p) exit 1}' "$work/ports" /proc/net/tcp ||
+    die "Один из портов Xray уже занят. Не могу проверить подписку."
+  { echo 'proxies:'; cat "$t/proxies.yaml"; } > "$work/proxies"
+  GOMEMLIMIT=$((MEMT/4))MiB /usr/bin/xray run -c "$work/config.json" > "$work/run.log" 2>&1 </dev/null &
+  pid=$!
+  "$DIR/startcheck.sh" first "$work/proxies" "$pid" &&
+    kill -0 "$pid" 2>/dev/null || die "Xray не подтвердил доступ через VPN. Проверьте подписку, WAN и совместимость xray-core. E35 и E28 не доказывают причину."
+)
+
+first_api() {
+  local key
+  key=$(head -1 /etc/connecta/secret 2>/dev/null || true)
+  if [ -n "$key" ]; then
+    printf 'Authorization: Bearer %s\n' "$key" |
+      curl -q -fs --noproxy '*' -m 10 --max-filesize 2097152 -H @- "http://127.0.0.1:9090/$1"
+  else
+    curl -q -fs --noproxy '*' -m 10 --max-filesize 2097152 "http://127.0.0.1:9090/$1"
+  fi
+}
+selected_ready() {
+  local node
+  # Проверяем конечный узел текущей группы, даже если остальные профили рабочие.
+  node=$(first_api proxies | jq -ser '
+    .[0].proxies as $p |
+    def leaf($n;$d):
+      if $d>7 or $n==null then empty
+      elif $p[$n].now then leaf($p[$n].now;$d+1)
+      elif ($p[$n].type // "" | ascii_downcase)=="socks5" then $n|@uri
+      else empty end;
+    leaf("🛡️ VPN";0)' 2>/dev/null) || return 1
+  [ -n "$node" ] || return 1
+  first_api "proxies/$node/delay?timeout=7000&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204" |
+    jq -se '.[0].delay | numbers | .>0' >/dev/null 2>&1
+}
+lan_ready() {
+  local lan
+  lan=$(uci -q get network.lan.device) || lan=br-lan
+  /etc/init.d/dnsmasq running >/dev/null 2>&1 &&
+    /etc/init.d/xray-sub running >/dev/null 2>&1 &&
+    uci -q get 'dhcp.@dnsmasq[0].server' | grep -qF '127.0.0.1#7874' &&
+    nft list chain inet connecta_guard no_bypass >/dev/null 2>&1 &&
+    { [ ! -f /etc/connecta/killswitch ] || nft list chain inet connecta_ks forward >/dev/null 2>&1; } &&
+    nft list chain inet clash mangle 2>/dev/null | awk -v lan="$lan" '
+      /iifname/ && index($0,"\"" lan "\"")==0 {next}
+      /iifname/ && /return/ {exit 1}
+      /jump CLASH_MARK/ {found=1; exit}
+      END {if(!found) exit 1}' &&
+    nft list chain inet clash CLASH_MARK 2>/dev/null | grep -Eq '(l4proto (6|tcp)|tcp) .*mark set (0x0*1|1)( |$)' &&
+    nft list chain inet clash proxy 2>/dev/null | grep -Eq '(l4proto (6|tcp)|tcp) .*tproxy .*:7894' &&
+    ip rule show | grep -Eq 'fwmark (0x0*1|1)(/0xffffffff)? .*lookup 100( |$)' &&
+    ip route show table 100 | grep -Eq '^local (default|0\.0\.0\.0/0) dev lo' &&
+    awk '$4=="0A" && $2 ~ /:1EC2$/ {dns=1}
+         $4=="0A" && $2 ~ /:1ED6$/ {proxy=1}
+         END {exit !(dns && proxy)}' /proc/net/tcp /proc/net/tcp6 &&
+    nslookup www.gstatic.com 127.0.0.1 >/dev/null 2>&1 &&
+    selected_ready
+}
+
+if [ "$FIRST" = 1 ]; then
+  say "Проверяю Xray $(xray version | head -1 | awk '{print $2}') и подписку до переключения домашней сети..."
+  CONNECTA_INSTALL=probe /usr/bin/xray-sub-update.sh || die "Не удалось подготовить Xray для проверки."
+  probe_vpn
+  say "VPN ответил. Сохраняю возможность отката до проверки LAN."
+  /etc/init.d/connecta-ks enable
+  touch "$B/touched"
+fi
+
+# ---------- 2. SSClash ----------
+if [ ! -x /etc/init.d/clash ] || [ ! -x /opt/clash/bin/clash ]; then
+  say "Устанавливаю SSClash и ядро Mihomo..."
+  curl -fsSL --retry 3 -o /tmp/install-ssclash.sh \
+    https://raw.githubusercontent.com/zerolabnet/SSClash/main/install-ssclash.sh \
+    || die "Не удалось скачать установщик SSClash (нет доступа к GitHub?)"
+  ash /tmp/install-ssclash.sh </dev/null || true
+  rm -f /tmp/install-ssclash.sh
+  [ -x /etc/init.d/clash ] || die "SSClash не установился. Смотрите вывод выше."
+  [ -x /opt/clash/bin/clash ] || die "Ядро Mihomo (/opt/clash/bin/clash) не скачалось. Смотрите вывод выше."
+else
+  say "SSClash и ядро Mihomo уже установлены"
+fi
+
+schedule() {
 # ---------- 7. Расписание: подписка (по умолчанию каждые 6 часов) и обновление скрипта ----------
 # Если расписание уже есть (в т.ч. изменённое пользователем) — не трогаем его
 touch /etc/crontabs/root
@@ -3222,14 +3507,18 @@ grep -q 'connecta-ks.sh sample' /etc/crontabs/root || \
   echo "* * * * * /usr/bin/connecta-ks.sh sample >/dev/null 2>&1" >> /etc/crontabs/root
 /etc/init.d/cron enable 2>/dev/null || true
 /etc/init.d/cron restart 2>/dev/null || true
+}
+if [ "$FIRST" = 0 ]; then schedule; fi
 
 # ---------- 8. Первый запуск ----------
 say "Загружаю подписку..."
-set +e
-CONNECTA_INSTALL=1 /usr/bin/xray-sub-update.sh || die "Не удалось применить подписку и настройки. Причина указана выше."
-echo "$VERSION" > "$DIR/version"
+mode=1
+if [ "$FIRST" = 1 ]; then mode=first; else set +e; fi
+CONNECTA_INSTALL="$mode" /usr/bin/xray-sub-update.sh || die "Не удалось применить подписку и настройки. Причина указана выше."
+if [ "$FIRST" = 0 ]; then echo "$VERSION" > "$DIR/version"; fi
 /usr/bin/connecta-ks.sh apply || die "Не удалось применить правила защиты LAN"
 if [ -f "$DIR/plan-off" ]; then
+  [ "$FIRST" = 0 ] || die "Тариф не позволяет включить VPN."
   say "VPN не включён: $(cat "$DIR/plan-off"). Оформите тариф «Роутеры»: $PLAN_URL"
   say "Когда тариф появится, VPN включится сам при ближайшем обновлении подписки (connecta plan)."
   return 0
@@ -3248,11 +3537,18 @@ if ! pidof clash >/dev/null 2>&1 && ! pidof mihomo >/dev/null 2>&1; then
   logread 2>/dev/null | grep -iE "clash|mihomo" | tail -8
   say "Пришлите этот вывод в поддержку. Свободная память: $(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo) МБ"
 fi
-# Снимаем ручные закрепления в автогруппах (замочки), если они остались с прошлых версий
+if [ "$FIRST" = 1 ]; then
+  "$DIR/startcheck.sh" first "$CLASH_DIR/config.yaml" || die "После запуска Xray не ответил ни один основной профиль."
+  lan_ready || { sleep 3; lan_ready; } || die "Проверка DNS, защиты, TPROXY или выбранного профиля VPN не прошла."
+  schedule
+  # Единственная точка фиксации. После неё ни одна ошибка не снимает защиту.
+  mv "$DIR/first.pending" "$DIR/version"
+  say "Первая установка завершена. Проверены VPN, DNS и правила LAN."
+else
+  "$DIR/startcheck.sh" || say "Часть профилей не ответила. Повторить проверку: connecta check-start"
+fi
+set +e
 ( sleep 8; /usr/bin/connecta unlock >/dev/null 2>&1 ) &
-
-# Сравниваем все обычные профили, не делая вывод по одному IP.
-"$DIR/startcheck.sh" || say "Часть профилей не ответила. Повторить проверку: connecta check-start"
 LANIP=$(uci -q get network.lan.ipaddr | cut -d/ -f1)
 say "Панель управления: http://${LANIP:-IP-роутера}:9090/ui"
 say "Сайт без VPN: connecta add сайт.ru   (список: connecta list)"
