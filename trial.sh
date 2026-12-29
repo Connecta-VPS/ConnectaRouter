@@ -3,6 +3,8 @@
 # Установка не выполняется. Данные подписки не покидают роутер.
 umask 077
 export LC_ALL=C XRAY_LOCATION_ASSET=/usr/share/xray-sub GOMEMLIMIT=60MiB
+XRAY=/usr/bin/xray
+[ ! -r /etc/xray-sub/platform ] || . /etc/xray-sub/platform
 raw=/tmp/xray-sub/raw
 cfg=$(ubus call service list '{"name":"xray-sub"}' 2>/dev/null |
   jq -r '.["xray-sub"].instances[]? | select(.running) | .command[-1]' | head -1)
@@ -256,7 +258,7 @@ prepare() {
   wan_config "$dev" "$work/config.json" > "$work/bound.json" &&
   jq '.inbounds |= map(select(.protocol=="socks" and .listen=="127.0.0.1")) | .inbounds |= .[:32]' \
     "$work/bound.json" > "$work/config.json" &&
-  xray run -test -c "$work/config.json" >/dev/null 2>&1
+  "$XRAY" run -test -c "$work/config.json" >/dev/null 2>&1
 }
 prepare 0 || prepare 1 || { echo "Конфигурация теста не принята Xray."; exit 1; }
 jq -r --argjson base "$base" '. as $c | .inbounds[] | .tag as $in
@@ -265,7 +267,7 @@ jq -r --argjson base "$base" '. as $c | .inbounds[] | .tag as $in
   | [$c.routing.rules[] | select(.outboundTag!="connecta-block") |
       select(any(.inboundTag[]?; . as $t | $returns|index($t)!=null))] as $restored
   | [.port-$base+10808,.port,($restored|length)] | @tsv' "$work/config.json" > "$work/ports" || exit 1
-xray run -c "$work/config.json" </dev/null >/dev/null 2>&1 &
+"$XRAY" run -c "$work/config.json" </dev/null >/dev/null 2>&1 &
 pid=$!
 echo "Жду первых проверок Burst (12 секунд). Для остановки нажмите Ctrl+C."
 sleep 12

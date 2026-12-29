@@ -6,7 +6,19 @@ for tool in jq curl ubus; do
   command -v "$tool" >/dev/null || { echo "Не найден $tool"; exit 1; }
 done
 echo "ConnectaRouter: $(head -1 /etc/xray-sub/version 2>/dev/null | tr -cd '0-9')"
-xray version 2>/dev/null | awk 'NR==1 {print "Xray:",$2}'
+XRAY=/usr/bin/xray
+GL=0
+[ ! -r /etc/xray-sub/platform ] || . /etc/xray-sub/platform
+"$XRAY" version 2>/dev/null | awk 'NR==1 {print "Xray:",$2}'
+if nft list table inet connecta_pause >/dev/null 2>&1; then
+  echo "VPN на паузе. Проверка профилей пропущена."
+  exit 0
+fi
+if [ "$GL" = 1 ]; then
+  nft list chain inet connecta_guard gl_mark 2>/dev/null | grep 'counter'
+  nft list chain inet clash connecta_gl 2>/dev/null | grep 'counter' ||
+    nft list chain inet clash flint_lan 2>/dev/null | grep 'counter' || echo "Не найдено правило GL.iNet."
+fi
 awk '/MemAvailable:/ {print "RAM available:",int($2/1024),"MiB"}' /proc/meminfo
 net=wan
 if [ -s /etc/connecta/wan ]; then net=$(head -1 /etc/connecta/wan); fi

@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026122802
+VERSION=2026122901
 
 # Тариф «Роутеры»: 0 — проверка выключена (работает любая подписка), 1 — включена.
 # Включайте (и повышайте VERSION), когда тариф, бот и объявление для клиентов готовы.
@@ -66,8 +66,8 @@ if [ "$SUB_URL" != uninstall ] && nft list table inet connecta_pause >/dev/null 
 fi
 put "$UNDO" <<'EOUNDO'
 #!/bin/sh
-# Только явное удаление или незавершённая ПЕРВАЯ установка.
-# Никогда не вызывается при отказе VPN, проверке подписки или обновлении.
+# Удаление и откат доступны только при uninstall или незавершённой первой установке.
+# Ветка restore-paused-dns заканчивается до любых операций удаления.
 D=/etc/xray-sub
 B=$D/before
 C=/opt/clash
@@ -76,7 +76,7 @@ DNS='dhcp.@dnsmasq[0]'
 say() { echo ">>> $*"; }
 case "$1" in
   abort) [ -f "$D/first.pending" ] && [ ! -e "$D/version" ] || exit 1 ;;
-  uninstall) ;;
+  uninstall|restore-paused-dns) ;;
   *) exit 1 ;;
 esac
 ours() {
@@ -117,6 +117,19 @@ restore_dns() {
   ! uses_dns && /etc/init.d/dnsmasq restart >/dev/null 2>&1 || return 1
   /etc/init.d/dnsmasq running >/dev/null 2>&1 || { sleep 2; /etc/init.d/dnsmasq running >/dev/null 2>&1; }
 }
+if [ "$1" = restore-paused-dns ]; then
+  # Только при остановленном собственном SSClash. Не фиксируем чужие правки LuCI.
+  ours && ! nft list table inet clash >/dev/null 2>&1 &&
+    ! pidof clash >/dev/null && ! pidof mihomo >/dev/null || exit 1
+  changes=$(uci -q changes dhcp) || exit 1
+  [ -z "$changes" ] || exit 1
+  if ! uses_dns; then
+    [ -f "$B/noresolv" ] && [ "$(cat "$B/noresolv")" != 1 ] &&
+      [ "$(uci -q get "$DNS.noresolv")" = 1 ] && [ -z "$(uci -q get "$DNS.server")" ] || exit 1
+  fi
+  restore_dns
+  exit $?
+fi
 failed=0
 if [ "$managed" = 1 ]; then
   if [ -x "$S" ]; then
@@ -168,6 +181,16 @@ fi
 [ ! -f "$B/created-ks" ] || rm -f /etc/connecta/killswitch
 rm -f /tmp/connecta-stats.info /tmp/connecta-traffic/state /tmp/connecta-traffic/saved /tmp/connecta-traffic/error
 rm -f /etc/init.d/connecta-dns /var/run/connecta-xray.json /usr/bin/connecta-guard.sh
+rm -f /usr/lib/connecta/26.3.27/xray
+if [ -f "$D/ax-core.sh" ]; then
+  rm -f /usr/lib/connecta/26.11.9/arm.zip
+  rmdir /usr/lib/connecta/26.11.9 2>/dev/null || :
+  if [ ! -L /tmp/connecta-26119-lite ]; then
+    rm -f /tmp/connecta-26119-lite/xray
+    rmdir /tmp/connecta-26119-lite 2>/dev/null || :
+  fi
+fi
+rmdir /usr/lib/connecta/26.3.27 /usr/lib/connecta 2>/dev/null || :
 rm -f /etc/init.d/xray-sub /etc/init.d/connecta-ks /usr/bin/xray-sub-update.sh /usr/bin/connecta /usr/bin/connecta-autoupdate.sh /usr/bin/connecta-ks.sh
 rm -rf /www/luci-static/resources/view/connecta /tmp/connecta-luci
 rm -f /usr/bin/connecta-luci /usr/bin/connecta-power /usr/share/luci/menu.d/luci-app-connecta.json /usr/share/rpcd/acl.d/luci-app-connecta.json
@@ -224,13 +247,76 @@ elif [ ! -s "$DIR/version" ] && ! nft list table inet connecta_guard >/dev/null 
 fi
 
 # ---------- 1. Пакеты ----------
+GL=0
+AX=0
+case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+  xiaomi,mi-router-ax3000t|xiaomi,mi-router-ax3000t-ubootmod)
+    if [ "$(uname -m)" = aarch64 ]; then AX=1; fi ;;
+  glinet,*|gl-inet,*)
+    if [ -f /etc/glversion ] || ip -4 rule show | grep -Eq 'fwmark 0x8000/0xf000 .*lookup main'; then GL=1; fi ;;
+esac
+XRAY=/usr/bin/xray
+if [ "$GL" = 1 ] && [ "$(uname -m)" = aarch64 ]; then
+  XRAY=/usr/lib/connecta/26.3.27/xray
+elif [ "$AX" = 1 ]; then
+  # Сохраняем рабочее новое системное ядро. Уже выбранный компактный вариант
+  # переживает обновления пакетов OpenWrt, подписки и самой Connecta.
+  if [ -f /usr/lib/connecta-ax-26119/xray.gz ] || [ -f "$DIR/ax-core.sh" ] ||
+     [ ! -x "$XRAY" ] || "$XRAY" version | grep -Eq '^Xray (25\.1\.30|26\.12\.22)( |$)'; then
+    XRAY=/tmp/connecta-26119-lite/xray
+  fi
+fi
+
+# Отдельный бинарник с фиксированной версией. opkg не заменит его при обновлении
+# xray-core. Не меняем системный Xray даже при неудачной первой установке.
+gl_core() (
+  set -e
+  umask 077
+  dest=${XRAY%/*}
+  if [ -x "$XRAY" ] && "$XRAY" version | grep -q '^Xray 26\.3\.27 '; then exit 0; fi
+  [ "$(awk '/MemAvailable:/ {print int($2/1024)}' /proc/meminfo)" -ge 96 ] || exit 1
+  mkdir -p "$dest"
+  work=$(mktemp -d /tmp/connecta-gl.XXXXXX)
+  trap 'rm -f "$work/x.zip" "$dest/.new"; rmdir "$work"' EXIT
+  trap 'exit 1' INT TERM HUP
+  curl -q -fsSL --retry 2 --max-time 240 -o "$work/x.zip" \
+    https://github.com/XTLS/Xray-core/releases/download/v26.3.27/Xray-linux-arm64-v8a.zip
+  echo "4d30283ae614e3057f730f67cd088a42be6fdf91f8639d82cb69e48cde80413c  $work/x.zip" | sha256sum -c -
+  [ "$(df -k "$dest" | awk 'END{print $(NF-2)}')" -ge 49152 ] || { echo "Для Xray на GL.iNet нужно 48 МиБ во flash."; exit 1; }
+  unzip -op "$work/x.zip" xray > "$dest/.new"
+  chmod 755 "$dest/.new"
+  "$dest/.new" version | grep -q '^Xray 26\.3\.27 '
+  mv "$dest/.new" "$XRAY"
+)
+
 # Запуск менеджера пакетов: stdin закрыт, при ошибке показываем её текст
 pkg_run() {
   "$@" </dev/null >/tmp/connecta-pkg.log 2>&1 && return 0
   tail -15 /tmp/connecta-pkg.log >&2
   return 1
 }
-if command -v apk >/dev/null 2>&1; then
+if [ "$AX" = 1 ] || [ "$GL" = 1 ]; then
+  # Один недоступный feed GL не должен останавливать работу с остальными.
+  # Никаких --force-* и отключения проверки подписей.
+  if command -v opkg >/dev/null 2>&1; then manager=opkg; add=install
+  elif command -v apk >/dev/null 2>&1; then manager=apk; add=add
+  else die "Не найден менеджер пакетов OpenWrt."; fi
+  need=''
+  for app in jq unzip; do command -v "$app" >/dev/null || need="$need $app"; done
+  if [ "$XRAY" = /usr/bin/xray ] && [ ! -x "$XRAY" ]; then need="$need xray-core"; fi
+  if ! curl -V >/dev/null 2>&1; then
+    need="$need curl"
+    if [ "$GL" = 1 ] && [ "$manager" = opkg ]; then need="$need libcurl4"; fi
+  fi
+  if [ -n "$need" ] || [ ! -x /etc/init.d/clash ] || [ ! -x /opt/clash/bin/clash ] ||
+     { [ ! -f "$DIR/platform" ] && ! command -v conntrack >/dev/null; }; then
+    pkg_run "$manager" update || say "Часть списков $manager недоступна. Проверяю установку зависимостей."
+    if [ -n "$need" ]; then pkg_run "$manager" "$add" $need || die "Не установлены пакеты OpenWrt:$need"; fi
+    command -v conntrack >/dev/null || pkg_run "$manager" "$add" conntrack ||
+      say "Без conntrack старые запросы DNS могут ждать истечения тайм-аута."
+  fi
+  curl -V >/dev/null 2>&1 || die "Проверьте совместимость curl и libcurl."
+elif command -v apk >/dev/null 2>&1; then
   say "Устанавливаю пакеты (apk)..."
   pkg_run apk update || die "Не удалось обновить список пакетов (apk update). Проверьте интернет на роутере: ping -c2 downloads.openwrt.org"
   pkg_run apk add xray-core jq curl || die "Не удалось установить xray-core, jq, curl. Проверьте место: df -h /overlay"
@@ -241,9 +327,10 @@ elif command -v opkg >/dev/null 2>&1; then
 else
   die "Не найден менеджер пакетов (apk/opkg). Это точно OpenWrt?"
 fi
-command -v xray >/dev/null 2>&1 || die "xray-core не установился"
+if [ "$XRAY" = /usr/lib/connecta/26.3.27/xray ]; then gl_core; fi
+if [ "$XRAY" = /usr/bin/xray ]; then [ -x "$XRAY" ] || die "xray-core не установился"; fi
 command -v jq   >/dev/null 2>&1 || die "jq не установился"
-# unzip нужен только для смены панели управления (connecta ui); не критичен
+# Для системного Xray unzip нужен только для смены панели управления.
 command -v unzip >/dev/null 2>&1 || { if command -v apk >/dev/null 2>&1; then pkg_run apk add unzip || true; else pkg_run opkg install unzip || true; fi; }
 
 # Стандартная служба xray из пакета не нужна
@@ -303,6 +390,57 @@ fi
 # ---------- 3. Настройки ----------
 mkdir -p "$DIR" /etc/connecta
 put "$DIR/uninstall.sh" < "$UNDO"
+if [ "$XRAY" = /tmp/connecta-26119-lite/xray ]; then
+  put "$DIR/ax-core.sh" <<'EOAX'
+#!/bin/sh
+# На AX3000T храним во flash только архив. После перезагрузки интернет
+# для распаковки не нужен. Ранее сохранённый AX3000T-Keep используем без копирования.
+set -eu
+umask 077
+ram=/tmp/connecta-26119-lite
+dest=/usr/lib/connecta/26.11.9
+legacy=/usr/lib/connecta-ax-26119/xray.gz
+digest=c2d1e66a130556d32089adcf38202fcb6f9027e41fb456cc2cda9a5fabdc093a
+ziphash=64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be
+verify() { [ -f "$1" ] && [ ! -L "$1" ] && echo "$2  $1" | sha256sum -c - >/dev/null 2>&1; }
+[ ! -L "$ram" ] || exit 1
+if [ ! -d "$ram" ]; then mkdir "$ram"; fi
+[ "$(ls -nd "$ram" | awk '{print $3}')" = 0 ] || exit 1
+chmod 700 "$ram"
+if [ "$1" = prepare ] && verify "$ram/xray" "$digest"; then chmod 700 "$ram/xray"; exit 0; fi
+gzip_ok=0
+if [ -f "$legacy" ] && gzip -dc "$legacy" | sha256sum | grep -q "^$digest "; then gzip_ok=1; fi
+archive=$dest/arm.zip
+tmp=''
+download=''
+trap 'if [ -n "$tmp" ]; then rm -f "$tmp"; fi; if [ -n "$download" ]; then rm -f "$download"; fi' EXIT
+trap 'exit 1' INT TERM HUP
+if [ "$gzip_ok" = 0 ] && ! verify "$archive" "$ziphash"; then
+  [ "$1" = install ] || exit 1
+  mkdir -p "$dest"
+  [ "$(df -k "$dest" | awk 'END{print $(NF-2)}')" -ge 19456 ] || { echo "Для архива AX3000T нужно 19 МиБ во flash."; exit 1; }
+  download=$(mktemp "$dest/.arm.XXXXXX")
+  curl -q -fsSL --retry 2 --max-time 240 -o "$download" \
+    https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip
+  verify "$download" "$ziphash" || { echo "Неверная контрольная сумма архива Xray для AX3000T."; exit 1; }
+  mv -f "$download" "$archive"
+  download=''
+fi
+if verify "$ram/xray" "$digest"; then chmod 700 "$ram/xray"; exit 0; fi
+[ "$(df -k /tmp | awk 'END{print $(NF-2)}')" -ge 40000 ] &&
+  [ "$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)" -ge 64 ] ||
+  { echo "Недостаточно памяти для Xray на AX3000T. Нужно 64 МиБ доступной ОЗУ и 40 МБ в /tmp."; exit 1; }
+tmp=$(mktemp "$ram/core.XXXXXX")
+if [ "$gzip_ok" = 1 ]; then gzip -dc "$legacy" > "$tmp"
+else unzip -op "$archive" xray > "$tmp"; fi
+verify "$tmp" "$digest" || exit 1
+chmod 700 "$tmp"
+mv -f "$tmp" "$ram/xray"
+EOAX
+  sh "$DIR/ax-core.sh" install || die "Не удалось подготовить Xray 26.11.9 для Xiaomi AX3000T."
+fi
+printf 'XRAY=%s\nGL=%s\nAX=%s\n' "$XRAY" "$GL" "$AX" > "$DIR/platform.new"
+mv "$DIR/platform.new" "$DIR/platform"
 MAC=$(cat /sys/class/net/br-lan/address 2>/dev/null || cat /sys/class/net/eth0/address 2>/dev/null || echo unknown)
 HWID="openwrt-$(echo "$MAC" | md5sum | cut -c1-16)"
 (umask 077; : > "$DIR/settings.new")
@@ -684,6 +822,13 @@ if nft list table inet connecta_pause >/dev/null 2>&1; then
 fi
 DIR=/etc/xray-sub
 . "$DIR/settings"
+XRAY=/usr/bin/xray
+GL=0
+[ ! -r "$DIR/platform" ] || . "$DIR/platform"
+if [ "$XRAY" = /tmp/connecta-26119-lite/xray ]; then
+  sh "$DIR/ax-core.sh" prepare || { echo "Не удалось проверить ядро AX3000T."; exit 1; }
+  export GOMEMLIMIT=32MiB
+fi
 CLASH_CONF=/opt/clash/config.yaml
 TMP_DIR=/tmp/xray-sub
 mkdir -p "$TMP_DIR" && chmod 700 "$TMP_DIR" || exit 1
@@ -992,6 +1137,7 @@ jq --argjson port "$BASE_PORT" --argjson mark "$MARK" --argjson nohy "$1" "$INSE
 # Свежий Xray с GitHub (XTLS/Xray-core) — если версия из репозитория OpenWrt не знает Hysteria.
 # Новая версия сначала проверяет весь конфиг и только потом заменяет старую.
 xray_upgrade() {
+  [ "$XRAY" = /usr/bin/xray ] || return 1
   # Архив и распакованный Xray временно лежат в оперативной памяти (/tmp) — на слабых роутерах не рискуем
   MA=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)
   [ "${MA:-0}" -ge 90 ] || { log "Мало свободной оперативной памяти (${MA:-?} МБ) — обновление Xray пропущено"; return 1; }
@@ -1030,14 +1176,14 @@ xray_upgrade() {
 }
 
 build_xray 0
-if ! xray run -test -c "$TMP_DIR/config.json" >"$TMP_DIR/test.log" 2>&1; then
+if ! "$XRAY" run -test -c "$TMP_DIR/config.json" >"$TMP_DIR/test.log" 2>&1; then
   if grep -qi hysteria "$TMP_DIR/test.log" && [ "$CONNECTA_INSTALL" != probe ] && xray_upgrade; then
     :   # конфиг с Hysteria уже собран и проверен новой версией Xray
   elif grep -qi hysteria "$TMP_DIR/test.log"; then
     # Обновить Xray не удалось — собираем балансеры из остальных серверов
     build_xray 1
-    if xray run -test -c "$TMP_DIR/config.json" >"$TMP_DIR/test.log" 2>&1; then
-      log "Внимание: версия Xray на роутере ($(xray version 2>/dev/null | head -1 | awk '{print $2}')) не поддерживает Hysteria — эти серверы пропущены, работают остальные. Чтобы включить их, обновите xray-core."
+    if "$XRAY" run -test -c "$TMP_DIR/config.json" >"$TMP_DIR/test.log" 2>&1; then
+      log "Xray $("$XRAY" version 2>/dev/null | head -1 | awk '{print $2}') не принял Hysteria. Эти серверы пропущены."
     else
       log "Ошибка: Xray не принял конфиг, оставляю старый. Подробности: $TMP_DIR/test.log"
       exit 1
@@ -1276,7 +1422,7 @@ if [ "$restart_xray" = 1 ] || [ "$CONNECTA_INSTALL" = 1 ]; then
   log "Xray: профиль и WAN применены"
 fi
 
-if [ -s /etc/connecta/devices.list ]; then
+if [ "$GL" = 1 ] || [ -s /etc/connecta/devices.list ]; then
   /usr/bin/connecta-ks.sh apply || { log "Не удалось обновить правила устройств"; exit 1; }
 fi
 log "Готово. Серверы: $(tr '\n' ';' < "$TMP_DIR/list.txt")"
@@ -1587,6 +1733,9 @@ case "$1" in
     else echo "Тариф ещё не проверялся. Выполните: connecta update"; fi ;;
   version)
     echo "Версия: $(cat /etc/xray-sub/version 2>/dev/null || echo неизвестна)"
+    XRAY=/usr/bin/xray
+    [ ! -r /etc/xray-sub/platform ] || . /etc/xray-sub/platform
+    "$XRAY" version 2>/dev/null | awk 'NR==1 {print "Xray Connecta:",$2}'
     if [ -f /etc/connecta/no-autoupdate ]; then echo "Автообновление: выключено"; else echo "Автообновление: включено (каждую ночь)"; fi ;;
   *)
     echo "connecta pause             — все устройства напрямую до включения или перезагрузки"
@@ -1656,6 +1805,8 @@ EODNS
 
 put /usr/bin/connecta-ks.sh <<'EOK'
 #!/bin/sh
+GL=0
+[ ! -r /etc/xray-sub/platform ] || . /etc/xray-sub/platform
 CF=/etc/connecta
 LIST=$CF/devices.list
 LABELS=$CF/device-names.json
@@ -2111,6 +2262,34 @@ devices() (
            panel:$panel, defaultProfile:$base, stats:$stats, since:($since|tonumber? // 0)}'
 )
 
+# GL и SSClash ставят метки при одном приоритете (-150). Когда GL был первым,
+# CLASH_MARK пропускает 0x8000. Повторяем штатные проверки только для этой
+# метки и возвращаем её исключениям. jump работает лишь внутри таблицы clash.
+# Не редактируем файлы пакета. После пересоздания таблицы восстанавливаем хук.
+gl_sync() {
+  [ "$GL" = 1 ] || return 0
+  nft list chain inet clash flint_lan >/dev/null 2>&1 && return 0
+  nft list chain inet clash connecta_gl >/dev/null 2>&1 && return 0
+  nft list chain inet clash mangle 2>/dev/null | awk -v lan="$LAN" '
+    /iifname/ && index($0,"\"" lan "\"")==0 {next}
+    /iifname/ && /return/ {exit 1}
+    /jump CLASH_MARK/ {found=1; exit}
+    END {if(!found) exit 1}' || return 1
+  nft list chain inet clash proxy 2>/dev/null | grep -q 'tproxy .*:7894' || return 1
+  nft -f - <<EOG
+add chain inet clash connecta_gl { type filter hook prerouting priority -148; policy accept; }
+add chain inet clash connecta_retry
+add rule inet clash connecta_gl iifname != "$LAN" return
+add rule inet clash connecta_gl meta nfproto != ipv4 return
+add rule inet clash connecta_gl ct status dnat return
+add rule inet clash connecta_gl meta l4proto { tcp, udp } th dport 53 return
+add rule inet clash connecta_gl meta l4proto { tcp, udp } meta mark 0x8000 counter jump connecta_retry
+add rule inet clash connecta_retry meta mark set 0
+add rule inet clash connecta_retry jump CLASH_MARK
+add rule inet clash connecta_retry meta mark 0 counter meta mark set 0x8000
+EOG
+}
+
 # Все таблицы обновляются одной транзакцией. Возврат из forward здесь
 # не отменяет обычную фильтрацию в fw4. SSClash пропускает routing-mark 2
 # в CLASH_MARK до блокировки QUIC и установки метки TPROXY (priority -150).
@@ -2177,8 +2356,18 @@ EONFT
   # Клиенты LAN не используют сторонние upstream dnsmasq даже при остановке
   # SSClash. Для исключённых MAC сохраняется прежний путь через порт 10553.
   # Метка выставляется до SSClash. NAT не затрагивает DNS самого роутера.
+  # GL после SSClash: восстанавливаем только 0x8001, до выбора страны (-101).
+  local gl_mark=''
+  if [ "$GL" = 1 ]; then
+    gl_mark="chain gl_mark {
+      type filter hook prerouting priority -149; policy accept;
+      ct status dnat return
+      iifname \"$LAN\" meta nfproto ipv4 meta l4proto { tcp, udp } th dport != 53 meta mark 0x8001 counter meta mark set 1
+    }"
+  fi
   cat <<EONFT
 table inet connecta_guard {
+  $gl_mark
   chain dns_mark {
     type filter hook prerouting priority -152; policy accept;
     $skip
@@ -2258,6 +2447,9 @@ apply_rules() {
     fi
   fi
   install_rules || return 1
+  if [ "$GL" = 1 ] && nft list chain inet clash proxy >/dev/null 2>&1; then
+    gl_sync || { echo "Не удалось согласовать метки GL.iNet с SSClash."; return 1; }
+  fi
   if [ -z "$macs" ] && dns_running; then /etc/init.d/connecta-dns stop; fi
   return 0
 }
@@ -2279,13 +2471,58 @@ listeners_ready() {
        END {exit !(socks && dns)}' /proc/net/tcp /proc/net/tcp6 2>/dev/null
 }
 uses_clash_dns() {
-  uci -q get 'dhcp.@dnsmasq[0].server' 2>/dev/null | grep -qF '127.0.0.1#7874'
+  uci -q get 'dhcp.@dnsmasq[0].server' 2>/dev/null | grep -Eq '(^| )127\.0\.0\.1#7874( |$)'
+}
+dns_answer() {
+  local answer
+  /etc/init.d/dnsmasq running >/dev/null 2>&1 || return 1
+  if command -v timeout >/dev/null 2>&1; then
+    answer=$(timeout 5 nslookup -type=A "$1" "$2" 2>/dev/null) || return 1
+  else
+    answer=$(nslookup -type=A "$1" "$2" 2>/dev/null) || return 1
+  fi
+  # Сам адрес резолвера в заголовке nslookup не является ответом.
+  printf '%s\n' "$answer" | awk '
+    /^Name[ \t]*:/ {name=1}
+    name && /^Address( [0-9]+)?:[ \t]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ {ok=1}
+    END {exit !ok}'
+}
+pause_dns() {
+  local addr
+  addr=$(ip -4 -o addr show dev "$LAN" scope global 2>/dev/null | awk 'NR==1 {split($4,a,"/"); print a[1]}')
+  [ -n "$addr" ] || addr=127.0.0.1
+  if uses_clash_dns || { [ "$(uci -q get 'dhcp.@dnsmasq[0].noresolv')" = 1 ] &&
+       [ -z "$(uci -q get 'dhcp.@dnsmasq[0].server')" ] &&
+       [ -f /etc/xray-sub/before/noresolv ] && [ "$(cat /etc/xray-sub/before/noresolv)" != 1 ]; }; then
+    sh /etc/xray-sub/uninstall.sh restore-paused-dns || return 1
+  fi
+  ! uses_clash_dns || return 1
+  dns_answer example.org "$addr" && return 0
+  # procd может показывать running до чтения новых настроек и resolvfile.
+  /etc/init.d/dnsmasq restart >/dev/null 2>&1 || return 1
+  sleep 2
+  dns_answer openwrt.org "$addr"
+}
+forget_dns_nat() {
+  # После удаления NAT-правил UDP-потоки с прежним портом клиента
+  # сохраняют DNAT. Остальные подключения не сбрасываем.
+  command -v conntrack >/dev/null 2>&1 || return 0
+  local family port
+  for family in ipv4 ipv6; do
+    for port in 7874 10553; do
+      conntrack -D -f "$family" -p udp --dport 53 --reply-port-src "$port" --dst-nat >/dev/null 2>&1 || :
+    done
+  done
 }
 protected() {
   nft list chain inet connecta_guard no_bypass >/dev/null 2>&1 &&
     { [ ! -f "$CF/killswitch" ] || nft list chain inet connecta_ks forward >/dev/null 2>&1; }
 }
 pause_all() {
+  local n=0 active=0 changes direct=''
+  if clash_up && ! paused; then active=1; fi
+  changes=$(uci -q changes dhcp) || return 1
+  [ -z "$changes" ] || { echo "Сначала примените или отмените несохранённые изменения DHCP в LuCI."; return 1; }
   # Остановка SSClash восстанавливает прежние параметры штатного dnsmasq.
   # Повторный stop без резервной копии может сбросить их.
   if clash_up || uses_clash_dns || [ -f /opt/clash/.dns_backup ] ||
@@ -2293,16 +2530,22 @@ pause_all() {
     /etc/init.d/clash stop >/dev/null 2>&1
   fi
   /etc/init.d/xray-sub stop >/dev/null 2>&1
-  local n=0
-  while clash_up || /etc/init.d/xray-sub running >/dev/null 2>&1 ||
-        ! /etc/init.d/dnsmasq running >/dev/null 2>&1; do
-    [ "$n" -lt 10 ] || { echo "Проверьте остановку служб и запуск dnsmasq."; return 1; }
+  while clash_up || /etc/init.d/xray-sub running >/dev/null 2>&1; do
+    [ "$n" -lt 10 ] || { echo "Проверьте остановку служб VPN."; return 1; }
     sleep 1; n=$((n+1))
   done
-  if uses_clash_dns || nft list table inet clash >/dev/null 2>&1; then
-    echo "SSClash не освободил DNS или перехват трафика."; return 1
+  if nft list table inet clash >/dev/null 2>&1; then
+    echo "SSClash не освободил перехват трафика."; return 1
   fi
-  # Одна транзакция, без изменения fw4, маршрутов провайдера и настроек на диске.
+  if ! pause_dns; then
+    echo "DNS локальной сети не подтвердил прямой режим. Проверьте dnsmasq и DNS провайдера."
+    if [ "$active" = 1 ]; then resume_all; fi
+    return 1
+  fi
+  # SSClash остановлен. Для прямого доступа сохраняем штатные метки GL.iNet.
+  if [ "$GL" != 1 ]; then
+    direct="chain direct { type filter hook prerouting priority -151; policy accept; iifname \"$LAN\" meta mark set 2; }"
+  fi
   nft -f - <<EOPAUSE || return 1
 add table inet connecta_devices
 delete table inet connecta_devices
@@ -2315,12 +2558,10 @@ delete table inet connecta_ks
 add table inet connecta_pause
 delete table inet connecta_pause
 table inet connecta_pause {
-  chain direct {
-    type filter hook prerouting priority -151; policy accept;
-    iifname "$LAN" meta mark set 2
-  }
+  $direct
 }
 EOPAUSE
+  forget_dns_nat
   if dns_running; then /etc/init.d/connecta-dns stop >/dev/null 2>&1; fi
   echo "VPN на паузе. Все устройства используют прямой доступ до включения VPN или перезагрузки роутера."
 }
@@ -2350,7 +2591,7 @@ resume_all() {
   local n=0
   while [ "$n" -lt 30 ]; do
     if clash_up && listeners_ready && /etc/init.d/xray-sub running >/dev/null 2>&1 &&
-       nft list chain inet clash proxy >/dev/null 2>&1 && protected; then
+       nft list chain inet clash proxy >/dev/null 2>&1 && protected && gl_sync; then
       echo "Защита восстановлена. SSClash и Xray запущены. Сохранённые маршруты устройств применены."
       return 0
     fi
@@ -2369,6 +2610,11 @@ case "$1" in
     if [ "${#mac}" != 17 ] || [ "$mac" = 00:00:00:00:00:00 ] || ! printf '%s\n' "$mac" | grep -Eq "$MAC_RE"; then
       echo "Введите MAC устройства, например 02:11:22:33:44:55"; exit 1
     fi ;;
+  gl-sync)
+    [ "$GL" = 1 ] && ! paused && protected &&
+      nft list chain inet connecta_guard gl_mark >/dev/null 2>&1 || exit 1
+    if nft list chain inet clash connecta_gl >/dev/null 2>&1 ||
+       nft list chain inet clash flint_lan >/dev/null 2>&1; then exit 0; fi ;;
   apply|pause|resume) ;;
   *) exit 1 ;;
 esac
@@ -2379,6 +2625,10 @@ tmp="$LIST.new"
 power_lock=''
 trap 'rm -f "$tmp" "$lock/rules"; rmdir "$lock"; if [ -n "$power_lock" ]; then rmdir "$power_lock"; fi' EXIT
 trap 'exit 1' INT TERM HUP
+if [ "$1" = gl-sync ]; then
+  [ "$GL" = 1 ] && ! paused && protected && gl_sync || exit 1
+  exit 0
+fi
 case "$1" in
   pause|resume)
     mkdir /tmp/connecta-service.lock 2>/dev/null || { echo "Идёт обновление Connecta. Повторите позже."; exit 1; }
@@ -2388,7 +2638,8 @@ case "$1" in
     else
       resume_all && exit 0
     fi
-    if paused; then echo "Внимание! Прямой доступ остаётся включён. Повторите включение VPN."
+    if [ "$1" = pause ] && protected && clash_up; then echo "Пауза не включена. Защита LAN действует."
+    elif paused; then echo "Внимание! Прямой доступ остаётся включён. Повторите включение VPN."
     elif protected; then echo "Защита LAN действует. Для запуска VPN повторите включение."
     else echo "Защита не подтверждена. Проверьте nftables."; fi
     exit 1 ;;
@@ -3232,7 +3483,8 @@ sh -n "$TMP/install.sh" || { log "Файл обновления $REMOTE повр
 log "Обновляю: $LOCAL -> $REMOTE"
 tar -czf "$TMP/backup.tgz" /etc/xray-sub /usr/bin/xray-sub-update.sh /usr/bin/connecta \
   /usr/bin/connecta-autoupdate.sh /usr/bin/connecta-ks.sh /etc/init.d/xray-sub /etc/init.d/connecta-ks /etc/init.d/connecta-dns \
-  /usr/bin/connecta-luci /usr/bin/connecta-power /www/luci-static/resources/view/connecta/main.js /opt/clash/config.yaml /etc/crontabs/root 2>/dev/null
+  /usr/bin/connecta-luci /usr/bin/connecta-power /www/luci-static/resources/view/connecta/main.js /opt/clash/config.yaml /etc/crontabs/root 2>/dev/null ||
+  { log "Не удалось создать резервную копию. Обновление отложено."; exit 1; }
 
 ok=0
 if sh "$TMP/install.sh" "$SUB_URL" > "$TMP/install.log" 2>&1; then
@@ -3251,7 +3503,11 @@ if sh "$TMP/install.sh" "$SUB_URL" > "$TMP/install.log" 2>&1; then
         [ "$code" = 204 ] && break
       done
       if pidof clash >/dev/null || pidof mihomo >/dev/null || /etc/init.d/clash running 2>/dev/null; then run=да; else run=нет; fi
-      if [ "$code" = 204 ] && [ "$run" = да ]; then ok=1; else why="попытка $n: ответ $code, Mihomo запущен: $run"; fi
+      if [ "$code" = 204 ] && [ "$run" = да ]; then
+        if grep -qx 'GL=1' "$DIR/platform" 2>/dev/null && ! /usr/bin/connecta-ks.sh gl-sync; then
+          why="Не подтверждены правила GL.iNet"
+        else ok=1; fi
+      else why="попытка $n: ответ $code, Mihomo запущен: $run"; fi
     done
     [ "$ok" = 1 ] || log "Проверка после установки: $why"
   fi
@@ -3276,12 +3532,13 @@ if [ "$ok" = 1 ]; then
   log "Обновлено до версии $REMOTE"
 else
   log "Версия $REMOTE не прошла проверку — откатываю. Лог: $TMP/install.log"
-  tar -xzf "$TMP/backup.tgz" -C /
+  tar -xzf "$TMP/backup.tgz" -C / || { log "Не удалось восстановить резервную копию."; exit 1; }
   /usr/bin/connecta-ks.sh apply
   echo "$REMOTE" > "$DIR/skip-version"
   /etc/init.d/cron restart 2>/dev/null
-  /etc/init.d/xray-sub restart 2>/dev/null
   /etc/init.d/clash restart 2>/dev/null
+  /etc/init.d/xray-sub restart 2>/dev/null
+  if grep -qx 'GL=1' "$DIR/platform" 2>/dev/null; then /usr/bin/connecta-ks.sh gl-sync; fi
   exit 1
 fi
 EOU
@@ -3294,6 +3551,9 @@ START=95
 STOP=10
 USE_PROCD=1
 . /etc/xray-sub/wan.sh
+XRAY=/usr/bin/xray
+GL=0
+[ ! -r /etc/xray-sub/platform ] || . /etc/xray-sub/platform
 
 # Повторно используем только успешный результат проверки того же WAN-конфига.
 # В ключ входят итоговые байты JSON, ядро и обе стандартные базы.
@@ -3303,7 +3563,7 @@ validation_key() {
 	command -v sha256sum >/dev/null || return 1
 	# Внешние наборы и дополнительные файлы могут меняться отдельно.
 	grep -Eiq 'ext(-ip|-domain)?:[^" ]+\.dat:|"(certificateFile|keyFile|filePath)"' "$1" && return 1
-	for file in "$1" /usr/bin/xray /usr/share/xray-sub/geoip.dat /usr/share/xray-sub/geosite.dat; do
+	for file in "$1" "$XRAY" /usr/share/xray-sub/geoip.dat /usr/share/xray-sub/geosite.dat; do
 		[ -s "$file" ] || return 1
 		h=$(sha256sum < "$file") || return 1
 		[ -n "$h" ] || return 1
@@ -3318,7 +3578,7 @@ validate_wan() {
 			return 0
 		fi
 	fi
-	XRAY_LOCATION_ASSET=/usr/share/xray-sub /usr/bin/xray run -test -c "$dir/config.json" >/dev/null 2>&1 || return 1
+	XRAY_LOCATION_ASSET=/usr/share/xray-sub "$XRAY" run -test -c "$dir/config.json" >/dev/null 2>&1 || return 1
 	if [ "$use" = 1 ]; then
 		temp=$(mktemp /etc/xray-sub/.valid.XXXXXX) || return 0
 		cat "$dir/key" > "$temp" && mv -f "$temp" "$stamp" || rm -f "$temp"
@@ -3334,6 +3594,10 @@ start_service() {
 	[ -f /etc/xray-sub/config.json ] || return 0
 	[ -f /etc/xray-sub/plan-off ] && return 0
 	nft list table inet connecta_pause >/dev/null 2>&1 && return 0
+	if [ "$XRAY" = /tmp/connecta-26119-lite/xray ]; then
+		sh /etc/xray-sub/ax-core.sh prepare || { logger -t xray-sub "Не удалось подготовить ядро AX3000T"; return 1; }
+		export GOMEMLIMIT=32MiB
+	fi
 	local net dev tmp cfg=/etc/xray-sub/config.json
 	net=$(wan_network)
 	dev=$(wan_device "$net") || dev=""
@@ -3366,8 +3630,9 @@ start_service() {
 		sleep 1
 		attempt=$((attempt+1))
 	done
+	if [ "$GL" = 1 ]; then /usr/bin/connecta-ks.sh gl-sync >/dev/null 2>&1 || :; fi
 	procd_open_instance
-	procd_set_param command /usr/bin/xray run -c "$cfg"
+	procd_set_param command "$XRAY" run -c "$cfg"
 	procd_set_param file "$cfg"
 	# Мягкий лимит памяти для Xray: четверть ОЗУ роутера — сборщик мусора работает активнее, без пиков
 	MEMT=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
@@ -3399,7 +3664,7 @@ probe_vpn() (
   trap 'exit 1' HUP TERM INT
   export XRAY_LOCATION_ASSET=/usr/share/xray-sub
   wan_config "$dev" "$t/config.json" > "$work/wan.json"
-  /usr/bin/xray run -test -c "$work/wan.json" > "$work/test.log" 2>&1 ||
+  "$XRAY" run -test -c "$work/wan.json" > "$work/test.log" 2>&1 ||
     die "Ядро Xray не приняло настройки выбранного WAN."
   # Даже при наличии исключения DIRECT успешная проверка возможна только через VPN.
   jq -e '
@@ -3412,7 +3677,7 @@ probe_vpn() (
        $4=="0A" {split($2,a,":"); if(a[2] in p) exit 1}' "$work/ports" /proc/net/tcp ||
     die "Один из портов Xray уже занят. Не могу проверить подписку."
   { echo 'proxies:'; cat "$t/proxies.yaml"; } > "$work/proxies"
-  GOMEMLIMIT=$((MEMT/4))MiB /usr/bin/xray run -c "$work/config.json" > "$work/run.log" 2>&1 </dev/null &
+  GOMEMLIMIT=$((MEMT/4))MiB "$XRAY" run -c "$work/config.json" > "$work/run.log" 2>&1 </dev/null &
   pid=$!
   "$DIR/startcheck.sh" first "$work/proxies" "$pid" &&
     kill -0 "$pid" 2>/dev/null || die "Xray не подтвердил доступ через VPN. Проверьте подписку, WAN и совместимость xray-core. E35 и E28 не доказывают причину."
@@ -3468,7 +3733,7 @@ lan_ready() {
 }
 
 if [ "$FIRST" = 1 ]; then
-  say "Проверяю Xray $(xray version | head -1 | awk '{print $2}') и подписку до переключения домашней сети..."
+  say "Проверяю Xray $("$XRAY" version | head -1 | awk '{print $2}') и подписку до переключения домашней сети..."
   CONNECTA_INSTALL=probe /usr/bin/xray-sub-update.sh || die "Не удалось подготовить Xray для проверки."
   probe_vpn
   say "VPN ответил. Сохраняю возможность отката до проверки LAN."
@@ -3482,6 +3747,10 @@ if [ ! -x /etc/init.d/clash ] || [ ! -x /opt/clash/bin/clash ]; then
   curl -fsSL --retry 3 -o /tmp/install-ssclash.sh \
     https://raw.githubusercontent.com/zerolabnet/SSClash/main/install-ssclash.sh \
     || die "Не удалось скачать установщик SSClash (нет доступа к GitHub?)"
+  if [ "$GL" = 1 ] && command -v opkg >/dev/null 2>&1; then
+    # Уже обновили доступные списки выше. Установку зависимостей выполняет SSClash.
+    sed -i 's/^PKG_UPDATED=0 /PKG_UPDATED=1 /' /tmp/install-ssclash.sh
+  fi
   ash /tmp/install-ssclash.sh </dev/null || true
   rm -f /tmp/install-ssclash.sh
   [ -x /etc/init.d/clash ] || die "SSClash не установился. Смотрите вывод выше."
@@ -3505,6 +3774,10 @@ grep -q 'connecta-ks.sh apply' /etc/crontabs/root || \
   echo "*/5 * * * * /usr/bin/connecta-ks.sh apply >/dev/null 2>&1" >> /etc/crontabs/root
 grep -q 'connecta-ks.sh sample' /etc/crontabs/root || \
   echo "* * * * * /usr/bin/connecta-ks.sh sample >/dev/null 2>&1" >> /etc/crontabs/root
+if [ "$GL" = 1 ]; then
+  grep -q 'connecta-ks.sh gl-sync' /etc/crontabs/root || \
+    echo "* * * * * /usr/bin/connecta-ks.sh gl-sync >/dev/null 2>&1" >> /etc/crontabs/root
+fi
 /etc/init.d/cron enable 2>/dev/null || true
 /etc/init.d/cron restart 2>/dev/null || true
 }
@@ -3515,10 +3788,10 @@ say "Загружаю подписку..."
 mode=1
 if [ "$FIRST" = 1 ]; then mode=first; else set +e; fi
 CONNECTA_INSTALL="$mode" /usr/bin/xray-sub-update.sh || die "Не удалось применить подписку и настройки. Причина указана выше."
-if [ "$FIRST" = 0 ]; then echo "$VERSION" > "$DIR/version"; fi
 /usr/bin/connecta-ks.sh apply || die "Не удалось применить правила защиты LAN"
 if [ -f "$DIR/plan-off" ]; then
   [ "$FIRST" = 0 ] || die "Тариф не позволяет включить VPN."
+  echo "$VERSION" > "$DIR/version" || die "Не удалось сохранить версию"
   say "VPN не включён: $(cat "$DIR/plan-off"). Оформите тариф «Роутеры»: $PLAN_URL"
   say "Когда тариф появится, VPN включится сам при ближайшем обновлении подписки (connecta plan)."
   return 0
@@ -3537,6 +3810,10 @@ if ! pidof clash >/dev/null 2>&1 && ! pidof mihomo >/dev/null 2>&1; then
   logread 2>/dev/null | grep -iE "clash|mihomo" | tail -8
   say "Пришлите этот вывод в поддержку. Свободная память: $(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo) МБ"
 fi
+if [ "$GL" = 1 ]; then
+  /usr/bin/connecta-ks.sh gl-sync || { sleep 2; /usr/bin/connecta-ks.sh gl-sync; } ||
+    die "Не подтверждены правила GL.iNet и SSClash."
+fi
 if [ "$FIRST" = 1 ]; then
   "$DIR/startcheck.sh" first "$CLASH_DIR/config.yaml" || die "После запуска Xray не ответил ни один основной профиль."
   lan_ready || { sleep 3; lan_ready; } || die "Проверка DNS, защиты, TPROXY или выбранного профиля VPN не прошла."
@@ -3545,6 +3822,7 @@ if [ "$FIRST" = 1 ]; then
   mv "$DIR/first.pending" "$DIR/version"
   say "Первая установка завершена. Проверены VPN, DNS и правила LAN."
 else
+  echo "$VERSION" > "$DIR/version" || die "Не удалось сохранить версию"
   "$DIR/startcheck.sh" || say "Часть профилей не ответила. Повторить проверку: connecta check-start"
 fi
 set +e
