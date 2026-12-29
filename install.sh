@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026122901
+VERSION=2026122902
 
 # Тариф «Роутеры»: 0 — проверка выключена (работает любая подписка), 1 — включена.
 # Включайте (и повышайте VERSION), когда тариф, бот и объявление для клиентов готовы.
@@ -439,7 +439,9 @@ mv -f "$tmp" "$ram/xray"
 EOAX
   sh "$DIR/ax-core.sh" install || die "Не удалось подготовить Xray 26.11.9 для Xiaomi AX3000T."
 fi
-printf 'XRAY=%s\nGL=%s\nAX=%s\n' "$XRAY" "$GL" "$AX" > "$DIR/platform.new"
+LITE_AUTO=off
+if [ "${MEMT:-0}" -gt 0 ] && [ "$MEMT" -le 256 ]; then LITE_AUTO=on; fi
+printf 'XRAY=%s\nGL=%s\nAX=%s\nLITE_AUTO=%s\n' "$XRAY" "$GL" "$AX" "$LITE_AUTO" > "$DIR/platform.new"
 mv "$DIR/platform.new" "$DIR/platform"
 MAC=$(cat /sys/class/net/br-lan/address 2>/dev/null || cat /sys/class/net/eth0/address 2>/dev/null || echo unknown)
 HWID="openwrt-$(echo "$MAC" | md5sum | cut -c1-16)"
@@ -1564,6 +1566,7 @@ case "$1" in
     sh /etc/xray-sub/uninstall.sh uninstall
     exit $? ;;
   pause|resume) exec /usr/bin/connecta-ks.sh "$1" ;;
+  lite) exec /usr/bin/connecta-ks.sh lite "$2" ;;
   wan)
     . /etc/xray-sub/wan.sh
     case "$2" in
@@ -1745,6 +1748,7 @@ case "$1" in
     echo "connecta list              — список исключений"
     echo "connecta devices           — устройства домашней сети и их режимы"
     echo "connecta devices day|week|month [N] — трафик за текущий период или N периодов назад"
+    echo "connecta lite [auto|on|off] — состояние или выбор облегчённого режима"
     echo "connecta rename <MAC> 'Имя' — имя устройства в Connecta (пустая строка сбрасывает имя)"
     echo "connecta countries         — список стран из основной подписки"
     echo "connecta wan [сеть|auto]   — показать или выбрать сеть провайдера для Xray"
@@ -1810,6 +1814,17 @@ GL=0
 CF=/etc/connecta
 LIST=$CF/devices.list
 LABELS=$CF/device-names.json
+lite_mode() {
+  mode=auto
+  if [ -f "$CF/lite-mode" ]; then read -r mode < "$CF/lite-mode" || mode=auto; fi
+  case "$mode" in
+    on|off) lite=$mode ;;
+    *) mode=auto; lite=${LITE_AUTO:-off} ;;
+  esac
+}
+lite_mode
+# В cron остаётся только короткая проверка режима, без UCI и работы со счётчиками.
+case "$1:$lite" in sample:on|flush:on) exit 0 ;; esac
 LAN=$(uci -q get network.lan.device); [ -n "$LAN" ] || LAN=br-lan
 case "$LAN" in *[!a-zA-Z0-9._:-]*) echo "Проверьте network.lan.device"; exit 1 ;; esac
 MAC_RE='^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$'
@@ -2102,7 +2117,7 @@ account() {
 }
 
 # Короткая блокировка для одновременного опроса LuCI, cron и остановки службы.
-collect() (
+traffic_lock() {
   mkdir -p "$RAM" || exit 1
   n=0
   while ! mkdir "$RAM/lock" 2>/dev/null; do
@@ -2111,6 +2126,8 @@ collect() (
   done
   trap 'rmdir "$RAM/lock"' EXIT
   trap 'exit 1' HUP TERM INT
+}
+collect_locked() {
   calendar || exit 1
   client_rows > "$w/rows" || exit 1
   stats_init || STATS=off
@@ -2129,6 +2146,18 @@ collect() (
     return 0
   fi
   return "$rc"
+}
+collect() (
+  traffic_lock
+  lite_mode
+  if [ "$lite" = on ]; then
+    [ "$1" = view ] || exit 0
+    # Только локальное обнаружение и сохранённые назначения.
+    client_rows > "$w/rows" || exit 1
+    : > "$w/traffic" && : > "$w/sums" && echo 'lite 0 - 0 - 0' > "$w/meta"
+    exit $?
+  fi
+  collect_locked "$1"
 )
 traffic_work() {
   umask 077
@@ -2136,8 +2165,45 @@ traffic_work() {
   trap 'rm -f "$w/traffic" "$w/live" "$w/wifi" "$w/rows" "$w/seed" "$w/nft" "$w/meta" "$w/daily" "$w/next" "$w/end" "$w/state" "$w/sums"; rmdir "$w"' EXIT
 }
 sample() (
+  [ "$lite" != on ] || exit 0
   traffic_work
   collect "$1"
+)
+
+lite_status() {
+  if [ "$lite" = on ]; then echo "Облегчённый режим включён ($mode). Учёт трафика приостановлен."
+  else echo "Облегчённый режим выключен ($mode)."; fi
+}
+
+# Разделяем блокировку со сборщиком. Не меняем сетевые правила и службы.
+change_lite() (
+  traffic_lock
+  lite_mode
+  case "$1" in
+    sync) target=$lite ;;
+    auto) target=${LITE_AUTO:-off} ;;
+    on|off) target=$1 ;;
+    *) echo "connecta lite [auto|on|off]"; exit 1 ;;
+  esac
+  if [ "$target" = on ]; then
+    if [ -s /tmp/connecta-stats.info ]; then
+      # Сохраняем последний интервал до снятия счётчиков, в том числе при обновлении.
+      ( traffic_work; collect_locked flush ) || {
+        echo "Не удалось сохранить статистику. Проверьте часы и свободное место."; exit 1
+      }
+    fi
+    for family in netdev inet; do
+      if nft list table "$family" connecta_stats >/dev/null 2>&1; then
+        nft delete table "$family" connecta_stats || exit 1
+      fi
+    done
+    rm -f /tmp/connecta-stats.info || exit 1
+  fi
+  if [ "$1" != sync ] && [ "$1" != "$mode" ]; then
+    printf '%s\n' "$1" > "$CF/lite-mode.new" && mv "$CF/lite-mode.new" "$CF/lite-mode" || exit 1
+  fi
+  lite_mode
+  lite_status
 )
 
 period_totals() {
@@ -2201,7 +2267,11 @@ devices() (
   traffic_work
   collect view || exit 1
   read -r STATS since today noon cutoff failure < "$w/meta" || exit 1
-  period_totals "$1" "$2" || exit 1
+  if [ "$STATS" = lite ]; then
+    period=day; offset=0; first=''; last=''; earliest=''; days=0; legacy=false; saved=0
+  else
+    period_totals "$1" "$2" || exit 1
+  fi
   active=false
   if dns_running && nft list table inet connecta_devices >/dev/null 2>&1; then active=true; fi
   wifi_macs > "$w/wifi"
@@ -2210,7 +2280,7 @@ devices() (
   base=''
   panel=false
   : > "$w/live"
-  if [ ! -f /etc/xray-sub/plan-off ] && live_routes > "$w/live"; then
+  if [ "$STATS" != lite ] && [ ! -f /etc/xray-sub/plan-off ] && live_routes > "$w/live"; then
     panel=true
     base=$(default_profile)
   else
@@ -2259,7 +2329,8 @@ devices() (
         | {devices:., countries:$names, active:$active, routed:$routed,
            history:{period:$period, offset:$offset, first:$first, last:$last, earliest:$earliest,
              today:$today, days:$days, legacy:$legacy, failure:$failure, saved:($saved|tonumber? // 0)},
-           panel:$panel, defaultProfile:$base, stats:$stats, since:($since|tonumber? // 0)}'
+           panel:$panel, defaultProfile:$base, stats:$stats, since:($since|tonumber? // 0)}
+        | if $stats=="lite" then .history=null else . end'
 )
 
 # GL и SSClash ставят метки при одном приоритете (-150). Когда GL был первым,
@@ -2603,6 +2674,15 @@ resume_all() {
 
 case "$1" in
   devices) devices "$2" "$3"; exit $? ;;
+  lite)
+    case "$2" in
+      ''|status) lite_status ;;
+      auto|on|off) change_lite "$2" ;;
+      *) echo "connecta lite [auto|on|off]"; exit 1 ;;
+    esac
+    exit $? ;;
+  lite-sync) change_lite sync; exit $? ;;
+  lite-state) printf '%s %s\n' "$mode" "$lite"; exit 0 ;;
   sample|flush) sample "$1"; exit $? ;;
   off|stop) nft delete table inet connecta_ks 2>/dev/null; exit 0 ;;
   bypass|restore|country|rename)
@@ -2671,7 +2751,7 @@ if [ "$1" = rename ]; then
   exit 0
 fi
 if [ "$1" = apply ]; then
-  sample sample || true
+  if [ "$lite" != on ]; then sample sample || true; fi
   apply_rules "$LIST" && exit 0
   # При сбое отдельного DNS на старте защита остальных должна работать.
   if ! nft list table inet connecta_guard >/dev/null 2>&1 || { [ -f "$CF/killswitch" ] && ! nft list table inet connecta_ks >/dev/null 2>&1; }; then
@@ -2715,6 +2795,7 @@ elif [ "$1" = country ]; then echo "$mac — для VPN выбран профи�
 else echo "$mac — снова по общим правилам Connecta."; fi
 echo "Переподключите устройство, чтобы закрыть старые соединения."
 EOK
+/usr/bin/connecta-ks.sh lite-sync || say "Проверьте учёт трафика командой connecta lite. Установка VPN продолжается."
 put /etc/init.d/connecta-ks <<'EOF'
 #!/bin/sh /etc/rc.common
 START=18
@@ -2739,6 +2820,11 @@ put /usr/bin/connecta-power <<'EOPOWER'
 # Отдельный путь в ACL LuCI с правом записи.
 case "$1" in
   pause|resume) CONNECTA_POWER=1 exec /usr/bin/connecta-luci run "$1" ;;
+  lite)
+    case "$2" in
+      on|off|auto) CONNECTA_POWER=1 exec /usr/bin/connecta-luci run lite "$2" ;;
+      *) exit 1 ;;
+    esac ;;
   *) exit 1 ;;
 esac
 EOPOWER
@@ -2767,11 +2853,15 @@ state() {
   if [ "$pause" = false ] && { pidof clash >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1; } &&
      /etc/init.d/xray-sub running >/dev/null 2>&1 && nft list chain inet clash proxy >/dev/null 2>&1; then run=true; fi
   off=false; [ -f /etc/xray-sub/plan-off ] && off=true
+  set -- $(/usr/bin/connecta-ks.sh lite-state)
+  lite=false; [ "$2" = on ] && lite=true
   jq -n --arg ver "$ver" --arg plan "$plan" --arg ui "$ui" --arg secret "$sec" --arg lan "$lan" \
+    --arg mode "${1:-auto}" --argjson lite "$lite" \
     --argjson abroad "$ab" --argjson killswitch "$ks" --argjson ks_active "$ksa" \
     --argjson running "$run" --argjson plan_off "$off" --argjson paused "$pause" --argjson guarded "$guard" \
     '{version:$ver, plan:$plan, ui:$ui, secret:$secret, lan:$lan, abroad:$abroad, killswitch:$killswitch,
-      ks_active:$ks_active, running:$running, plan_off:$plan_off, paused:$paused, guarded:$guarded}'
+      ks_active:$ks_active, running:$running, plan_off:$plan_off, paused:$paused, guarded:$guarded,
+      liteMode:$mode, lite:$lite}'
 }
 
 # Команда идёт, пока нет файла результата rc и жив процесс
@@ -2780,7 +2870,7 @@ is_running() { [ -f "$J/pid" ] && [ ! -f "$J/rc" ] && kill -0 "$(cat "$J/pid")" 
 run() {
   cmd="$1"; shift
   case "$cmd" in
-    pause|resume) [ "$CONNECTA_POWER" = 1 ] || { echo '{"started":false,"error":"permission"}'; exit 0; } ;;
+    pause|resume|lite) [ "$CONNECTA_POWER" = 1 ] || { echo '{"started":false,"error":"permission"}'; exit 0; } ;;
     abroad|killswitch|password|ui|add|del|update|bypass|restore|country|rename) ;;
     apply) ;;
     *) echo '{"started":false,"error":"unknown command"}'; exit 0 ;;
@@ -2919,7 +3009,7 @@ function showResult(title, s) {
 /* Запустить команду connecta (или применение настроек) и показать результат */
 function runJob(title, args) {
 	ui.showModal(title, [ E('p', { 'class': 'spinning' }, 'Выполняется, подождите…') ]);
-	var power = args[0] === 'pause' || args[0] === 'resume';
+	var power = args[0] === 'pause' || args[0] === 'resume' || args[0] === 'lite';
 	return fs.exec_direct(power ? '/usr/bin/connecta-power' : HELPER, power ? args : [ 'run' ].concat(args), 'json').then(function(r) {
 		if (r && r.busy) throw new Error('Другая команда ещё выполняется. Подождите минуту.');
 		if (!r || !r.started) throw new Error('Команда не запустилась');
@@ -3046,7 +3136,26 @@ function editDevice(d) {
 	input.focus();
 }
 
-function deviceSection(data) {
+function liteSection(st) {
+	var label = 'Облегчённый режим';
+	var options = [['auto','Авто'], ['on','Включить'], ['off','Выключить']];
+	var buttons = options.map(function(opt) {
+		var active = st.liteMode === opt[0];
+		var b = btn(opt[1], active ? 'cbi-button-action' : '', function() {
+			return runJob(label, ['lite', opt[0]]);
+		});
+		b.disabled = active;
+		return b;
+	});
+	return section(label, 'Авто включает режим на роутерах с ОЗУ до 256 МиБ. Переключение не перезапускает VPN.', [
+		row(buttons),
+		E('p', { 'class': 'cbi-section-descr' }, st.lite
+			? 'Включён. Учёт трафика приостановлен. История сохранена. Список устройств обновляется вручную.'
+			: 'Выключен. В облегчённом режиме отключаются счётчики трафика, показ активных соединений и автообновление списка устройств.')
+	]);
+}
+
+function deviceSection(data, lite) {
 	var css = [
 		'.ca-dev{container-type:inline-size;font-size:inherit}',
 		'.ca-dev .ca-line{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) minmax(154px,.88fr) minmax(250px,1.42fr);gap:12px;align-items:center;border-bottom:1px solid rgba(128,140,159,.22);padding:13px 4px}',
@@ -3071,7 +3180,9 @@ function deviceSection(data) {
 		'.ca-dev .ca-stats{font-variant-numeric:tabular-nums;line-height:1.55}.ca-dev .ca-info{overflow-wrap:anywhere;min-width:0}',
 		'.ca-dev .ca-head{opacity:.72;font-size:.92em;padding:8px 4px;background:rgba(128,140,159,.07)}',
 		'.ca-dev .ca-warning{color:#bb6314;padding:5px 0}.ca-dev .ca-note{opacity:.78;line-height:1.5;margin:10px 0 0;font-size:.94em}',
+		'.ca-dev .ca-line.ca-lite{grid-template-columns:minmax(0,1fr) minmax(248px,1fr)}',
 		'@container (max-width:850px){.ca-dev .ca-line{grid-template-columns:minmax(0,1fr) minmax(248px,1fr)}.ca-dev .ca-head{display:none}}',
+		'@container (max-width:545px){.ca-dev .ca-line.ca-lite{grid-template-columns:minmax(0,1fr)}}',
 		'@container (max-width:545px){.ca-dev .ca-line{grid-template-columns:minmax(0,1fr);gap:8px;padding:14px 0}.ca-dev .ca-stats{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px}}'
 	].join('\n');
 	var body = E('div'), totals = E('strong'), note = E('p', { 'class': 'ca-note' });
@@ -3158,9 +3269,11 @@ function deviceSection(data) {
 			return;
 		}
 		var online = s.devices.filter(function(d) { return d.online; }).length;
+		lite = s.stats === 'lite';
 		totals.textContent = 'Онлайн ' + online + ' из ' + s.devices.length;
 		showPeriod(s);
-		note.textContent = (s.stats === 'off' ? 'Счётчики сейчас недоступны. ' : '') +
+		note.textContent = lite ? 'Статус по Wi-Fi и таблице соседей. Показаны назначенные маршруты. Для обновления нажмите «Обновить список».' :
+			(s.stats === 'off' ? 'Счётчики сейчас недоступны. ' : '') +
 			(period === 'legacy' ? 'Сумма из предыдущей версии без разбивки по датам. ' :
 			'За выбранный период показан только трафик. Статус и маршруты — текущие. История за 120 дней по времени роутера. ') +
 			(s.stats === 'inet' ? 'Приём оценён по IP. ' : '') + 'Обновление каждые 20 секунд.';
@@ -3172,8 +3285,10 @@ function deviceSection(data) {
 		}
 		var countries = s.countries || [];
 		if (!countries.length) warning('В основной подписке нет доступных стран. Обновите подписку или выберите общие правила.');
-		body.appendChild(E('div', { 'class': 'ca-line ca-head' },
-			['Устройство', 'Сейчас', 'Трафик', 'Маршрут'].map(function(t) { return textNode('strong', '', t); })));
+		var line = lite ? 'ca-line ca-lite' : 'ca-line';
+		var columns = lite ? ['Устройство', 'Маршрут'] : ['Устройство', 'Сейчас', 'Трафик', 'Маршрут'];
+		body.appendChild(E('div', { 'class': line + ' ca-head' },
+			columns.map(function(t) { return textNode('strong', '', t); })));
 		s.devices.forEach(function(d) {
 			var title = d.name || d.ip || 'Сохранённое устройство';
 			var kind = deviceIcons[deviceIcon(d)];
@@ -3213,8 +3328,8 @@ function deviceSection(data) {
 				textNode('strong','',trafficSize(sum)),
 				textNode('div','ca-muted','↓ ' + trafficSize(d.download) + '   ↑ ' + trafficSize(d.upload))
 			]);
-			body.appendChild(E('div', { 'class':'ca-line' }, [ info, connection(s,d), meter,
-				E('div', { 'class':'ca-choice' }, [select,save]) ]));
+			var choice = E('div', { 'class':'ca-choice' }, [select,save]);
+			body.appendChild(E('div', { 'class':line }, lite ? [info, choice] : [info, connection(s,d), meter, choice]));
 			if (d.missing || (d.country && !s.routed))
 				warning(d.missing ? 'Профиль пропал из подписки. Пока действуют общие правила. При его возвращении выбор восстановится.'
 					: 'Выбор сохранён, но сейчас маршрутизация по странам не активна. Проверьте VPN и режим TPROXY.');
@@ -3239,10 +3354,12 @@ function deviceSection(data) {
 		});
 	}
 	draw(data);
-	var timer = setInterval(function() {
-		if (!root.isConnected) { clearInterval(timer); return; }
-		loadDevices(false);
-	}, 20000);
+	if (!lite) {
+		var timer = setInterval(function() {
+			if (!root.isConnected || lite) { clearInterval(timer); return; }
+			loadDevices(false);
+		}, 20000);
+	}
 	return section('Устройства и страны',
 		'Выберите страну и нажмите «Применить». В режиме «Без VPN» устройство выходит через провайдера даже при включённой защите.', [root]);
 }
@@ -3395,7 +3512,7 @@ return view.extend({
 			row([ btn('Проверить обновления', '', function() { runJob('Обновление', [ 'update' ]); }) ])
 		]);
 
-		return E('div', {}, head.concat([ modeSec, deviceSection(data[4]), ksSec, panelSec, directSec, customSec, updSec ]));
+		return E('div', {}, head.concat([ modeSec, liteSection(st), deviceSection(data[4], st.lite), ksSec, panelSec, directSec, customSec, updSec ]));
 	},
 
 	handleSave: null,
