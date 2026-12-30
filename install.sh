@@ -12,7 +12,7 @@
 # Чтобы обновление доехало до всех — УВЕЛИЧЬТЕ число VERSION ниже (например, дата + номер).
 # Если после обновления VPN на роутере не заработает, роутер сам откатится на прошлую версию.
 
-VERSION=2026122902
+VERSION=2026123001
 
 # Тариф «Роутеры»: 0 — проверка выключена (работает любая подписка), 1 — включена.
 # Включайте (и повышайте VERSION), когда тариф, бот и объявление для клиентов готовы.
@@ -123,12 +123,33 @@ if [ "$1" = restore-paused-dns ]; then
     ! pidof clash >/dev/null && ! pidof mihomo >/dev/null || exit 1
   changes=$(uci -q changes dhcp) || exit 1
   [ -z "$changes" ] || exit 1
-  if ! uses_dns; then
-    [ -f "$B/noresolv" ] && [ "$(cat "$B/noresolv")" != 1 ] &&
-      [ "$(uci -q get "$DNS.noresolv")" = 1 ] && [ -z "$(uci -q get "$DNS.server")" ] || exit 1
+  # SSClash удаляет .dns_backup при stop. Приоритет у снимка перед
+  # последним запуском, а не у настроек на дату установки Connecta.
+  case "$2" in
+    auto|manual) original=$2 ;;
+    *)
+      original=unknown
+      if [ -f "$B/noresolv" ]; then
+        case "$(cat "$B/noresolv")" in 1) original=manual ;; 0|'') original=auto ;; esac
+      fi ;;
+  esac
+  changed=0
+  if uses_dns; then
+    uci -q del_list "$DNS.server=127.0.0.1#7874" || exit 1
+    changed=1
   fi
-  restore_dns
-  exit $?
+  if [ "$original" = auto ] && [ "$(uci -q get "$DNS.noresolv")" = 1 ] &&
+     { [ "$changed" = 1 ] || [ -z "$(uci -q get "$DNS.server")" ]; }; then
+    uci -q set "$DNS.noresolv=0" || exit 1
+    changed=1
+  fi
+  if [ "$changed" = 1 ]; then
+    if [ "$(uci -q get "$DNS.cachesize")" = 0 ] && [ -f "$B/cachesize" ]; then
+      restore_option cachesize || exit 1
+    fi
+    uci -q commit dhcp && ! uses_dns && /etc/init.d/dnsmasq restart >/dev/null 2>&1 || exit 1
+  fi
+  exit 0
 fi
 failed=0
 if [ "$managed" = 1 ]; then
@@ -2545,34 +2566,82 @@ uses_clash_dns() {
   uci -q get 'dhcp.@dnsmasq[0].server' 2>/dev/null | grep -Eq '(^| )127\.0\.0\.1#7874( |$)'
 }
 dns_answer() {
-  local answer
-  /etc/init.d/dnsmasq running >/dev/null 2>&1 || return 1
-  if command -v timeout >/dev/null 2>&1; then
-    answer=$(timeout 5 nslookup -type=A "$1" "$2" 2>/dev/null) || return 1
+  local answer rc=0 domain="$1" addr="$2" mode="$3"
+  # При втором проходе используем тот же простой вызов, что и LuCI.
+  # Некоторые сборки не поддерживают -type=A или возвращают ошибку
+  # для AAAA, хотя корректный IPv4-ответ уже напечатан.
+  set -- "$domain" "$addr"
+  if [ "$mode" = typed ]; then set -- -type=A "$@"; fi
+  # В OpenWrt ссылка timeout на BusyBox может существовать без самого апплета.
+  # Проверяем запуск, иначе у nslookup остаётся собственный тайм-аут.
+  if timeout 2 /bin/sh -c : >/dev/null 2>&1; then
+    answer=$(timeout 5 nslookup "$@" 2>&1) || rc=$?
   else
-    answer=$(nslookup -type=A "$1" "$2" 2>/dev/null) || return 1
+    answer=$(nslookup "$@" 2>&1) || rc=$?
   fi
-  # Сам адрес резолвера в заголовке nslookup не является ответом.
+  # Игнорируем заголовок Server/Address, пустые и блокирующие ответы.
   printf '%s\n' "$answer" | awk '
-    /^Name[ \t]*:/ {name=1}
-    name && /^Address( [0-9]+)?:[ \t]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ {ok=1}
-    END {exit !ok}'
+    $1=="Name:" && NF>1 {name=1; next}
+    name && ($1=="Address:" || ($1=="Address" && $2~/^[0-9]+:$/)) {
+      ip=($1=="Address:" ? $2 : $3)
+      if (split(ip,a,/[.]/)!=4 || a[1]+0==0 || a[1]+0==127 || a[1]+0>=224) next
+      for (i=1;i<=4;i++) if (a[i]!~/^[0-9]+$/ || a[i]+0>255) next
+      ok=1
+    }
+    END {exit !ok}' && return 0
+  case "$answer" in
+    *REFUSED*) dns_error=REFUSED ;;
+    *SERVFAIL*) dns_error=SERVFAIL ;;
+    *NXDOMAIN*) dns_error=NXDOMAIN ;;
+    *'timed out'*|*'no servers'*) dns_error=timeout ;;
+    *'Connection refused'*) dns_error=refused ;;
+    *'Usage:'*|*'invalid option'*) dns_error=options ;;
+    *) dns_error="no-A/rc=$rc" ;;
+  esac
+  return 1
+}
+dns_ready() {
+  local n=0
+  while ! /etc/init.d/dnsmasq running >/dev/null 2>&1; do
+    [ "$n" -lt 5 ] || break
+    sleep 1
+    n=$((n+1))
+  done
+  # Статус procd может отставать от фактической готовности порта.
+  dns_answer example.org "$1" typed && return 0
+  sleep 1
+  dns_answer openwrt.org "$1" plain
 }
 pause_dns() {
-  local addr
+  local addr dns_error first_error
   addr=$(ip -4 -o addr show dev "$LAN" scope global 2>/dev/null | awk 'NR==1 {split($4,a,"/"); print a[1]}')
-  [ -n "$addr" ] || addr=127.0.0.1
-  if uses_clash_dns || { [ "$(uci -q get 'dhcp.@dnsmasq[0].noresolv')" = 1 ] &&
-       [ -z "$(uci -q get 'dhcp.@dnsmasq[0].server')" ] &&
-       [ -f /etc/xray-sub/before/noresolv ] && [ "$(cat /etc/xray-sub/before/noresolv)" != 1 ]; }; then
-    sh /etc/xray-sub/uninstall.sh restore-paused-dns || return 1
+  if [ -z "$addr" ]; then
+    addr=$(uci -q get network.lan.ipaddr | cut -d/ -f1)
+    case "$addr" in ''|*[!0-9.]*) addr=127.0.0.1 ;; esac
   fi
-  ! uses_clash_dns || return 1
-  dns_answer example.org "$addr" && return 0
-  # procd может показывать running до чтения новых настроек и resolvfile.
-  /etc/init.d/dnsmasq restart >/dev/null 2>&1 || return 1
-  sleep 2
-  dns_answer openwrt.org "$addr"
+  if uses_clash_dns || { [ "$(uci -q get 'dhcp.@dnsmasq[0].noresolv')" = 1 ] &&
+       [ -z "$(uci -q get 'dhcp.@dnsmasq[0].server')" ]; }; then
+    sh /etc/xray-sub/uninstall.sh restore-paused-dns "$1" ||
+      { echo "DNS: не удалось восстановить параметры после SSClash."; return 1; }
+  fi
+  if uses_clash_dns; then echo "DNS: осталась пересылка на остановленный порт 7874."; return 1; fi
+  dns_ready "$addr" && return 0
+  first_error=$dns_error
+  /etc/init.d/dnsmasq restart >/dev/null 2>&1 ||
+    { echo "DNS: не удалось перезапустить dnsmasq ($first_error)."; return 1; }
+  sleep 1
+  dns_ready "$addr" && return 0
+  echo "DNS: запрос к $addr не дал IPv4-адреса ($first_error, после перезапуска $dns_error)."
+  if ! /etc/init.d/dnsmasq running >/dev/null 2>&1; then
+    echo "Служба dnsmasq не запущена."
+  elif [ "$(uci -q get 'dhcp.@dnsmasq[0].noresolv')" = 1 ] && [ -z "$(uci -q get 'dhcp.@dnsmasq[0].server')" ]; then
+    echo "В dnsmasq отключено чтение resolv.conf, список DNS-серверов пуст."
+  elif [ "$addr" != 127.0.0.1 ] && dns_answer openwrt.org 127.0.0.1 plain; then
+    echo "На 127.0.0.1 есть ответ. Проверьте интерфейсы прослушивания DNS в LAN."
+  else
+    echo "Проверьте доступность DNS-серверов WAN и настройки пересылки dnsmasq."
+  fi
+  return 1
 }
 forget_dns_nat() {
   # После удаления NAT-правил UDP-потоки с прежним портом клиента
@@ -2590,12 +2659,18 @@ protected() {
     { [ ! -f "$CF/killswitch" ] || nft list chain inet connecta_ks forward >/dev/null 2>&1; }
 }
 pause_all() {
-  local n=0 active=0 changes direct=''
+  local n=0 active=0 changes direct='' original=unknown
   if clash_up && ! paused; then active=1; fi
   changes=$(uci -q changes dhcp) || return 1
   [ -z "$changes" ] || { echo "Сначала примените или отмените несохранённые изменения DHCP в LuCI."; return 1; }
   # Остановка SSClash восстанавливает прежние параметры штатного dnsmasq.
   # Повторный stop без резервной копии может сбросить их.
+  if [ -f /opt/clash/.dns_backup ]; then
+    case "$(grep '^NORESOLV=' /opt/clash/.dns_backup)" in
+      NORESOLV=|NORESOLV=0) original=auto ;;
+      NORESOLV=1) original=manual ;;
+    esac
+  fi
   if clash_up || uses_clash_dns || [ -f /opt/clash/.dns_backup ] ||
      nft list table inet clash >/dev/null 2>&1; then
     /etc/init.d/clash stop >/dev/null 2>&1
@@ -2608,8 +2683,7 @@ pause_all() {
   if nft list table inet clash >/dev/null 2>&1; then
     echo "SSClash не освободил перехват трафика."; return 1
   fi
-  if ! pause_dns; then
-    echo "DNS локальной сети не подтвердил прямой режим. Проверьте dnsmasq и DNS провайдера."
+  if ! pause_dns "$original"; then
     if [ "$active" = 1 ]; then resume_all; fi
     return 1
   fi
